@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "meeting-assistant"
+version = "0.1.0"
+description = "会议纪要系统：音视频采集、历史 MP4 导入、Gemini 多模态切片转写与时间轴归并"
+requires-python = ">=3.12"
+dependencies = [
+    "google-genai>=1.0.0",
+    "pydantic>=2.0.0",
+    "pillow>=10.0.0",
+    "numpy>=1.26.0",
+    "python-dotenv>=1.0.0",
+]
+
+[project.scripts]
+meeting-assistant = "meeting_assistant.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/meeting_assistant"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

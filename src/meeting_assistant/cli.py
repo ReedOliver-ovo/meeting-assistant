@@ -1,0 +1,349 @@
+"""meeting-assistant 命令行入口。"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from meeting_assistant.bundle import claim_next_pending_bundle, scan_pending_bundles
+from meeting_assistant.config import AppConfig, load_config
+from meeting_assistant.timeline_merger import format_mmss
+from meeting_assistant.transcriber import transcribe_bundle
+from meeting_assistant.video_importer import import_video
+
+
+def _configure_stdio() -> None:
+    """在 Windows 控制台下尽量启用 UTF-8 输出，避免中文打印异常。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def trigger_orca_bot(config: AppConfig) -> int:
+    """触发已配置的 Orca Automation；若未配置 automation_id 则安全跳过并返回 0。"""
+    automation_id = config.orca.automation_id.strip()
+    if not automation_id:
+        print("[trigger-bot] 未配置 orca.automation_id，跳过触发 Orca Automation。")
+        return 0
+
+    orca_cli = config.paths.orca_cli_path
+    if not orca_cli.is_file():
+        print(f"[trigger-bot] 未找到 Orca CLI：{orca_cli}", file=sys.stderr)
+        return 1
+
+    cmd = [str(orca_cli), "automations", "run", automation_id]
+    print(f"[trigger-bot] 正在触发 Orca Automation：{automation_id} ...")
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if proc.stdout.strip():
+        print(proc.stdout.strip())
+    if proc.returncode != 0:
+        if proc.stderr.strip():
+            print(proc.stderr.strip(), file=sys.stderr)
+        return proc.returncode
+    return 0
+
+
+def _cmd_import_video(args: argparse.Namespace, config: AppConfig) -> int:
+    bundle = import_video(
+        args.video_path,
+        config,
+        title=args.title or "",
+        force=bool(args.force),
+    )
+    if args.transcribe:
+        transcribe_bundle(bundle.root, config, force=bool(args.force))
+    if args.trigger_bot:
+        return trigger_orca_bot(config)
+    return 0
+
+
+def _cmd_transcribe(args: argparse.Namespace, config: AppConfig) -> int:
+    transcribe_bundle(args.bundle_dir, config, force=bool(args.force))
+    if args.trigger_bot:
+        return trigger_orca_bot(config)
+    return 0
+
+
+def _cmd_precheck(args: argparse.Namespace, config: AppConfig) -> int:
+    pending = scan_pending_bundles(config.paths.records_root)
+    if not pending:
+        return 1
+    for bundle in pending:
+        print(str(bundle.root))
+    return 0
+
+
+def _cmd_claim_next(args: argparse.Namespace, config: AppConfig) -> int:
+    bundle = claim_next_pending_bundle(config.paths.records_root)
+    if args.json:
+        if bundle is None:
+            print("null")
+            return 0
+        meeting_id = bundle.root.name
+        try:
+            meeting_id = bundle.read_meta().meeting_id
+        except Exception:
+            pass
+        payload = {
+            "bundle_dir": str(bundle.root),
+            "meeting_id": meeting_id,
+            "stage": "generating_minutes",
+        }
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+
+    if bundle is None:
+        return 1
+    print(str(bundle.root))
+    return 0
+
+
+def _cmd_list_pending(args: argparse.Namespace, config: AppConfig) -> int:
+    pending = scan_pending_bundles(config.paths.records_root)
+    rows: list[dict[str, Any]] = []
+    for bundle in pending:
+        status = bundle.read_status()
+        meta_dict: dict[str, Any] = {}
+        try:
+            meta = bundle.read_meta()
+            meta_dict = {
+                "meeting_id": meta.meeting_id,
+                "title": meta.title,
+                "duration_sec": meta.duration_sec,
+                "source_type": meta.source_type,
+                "audio_mode": meta.audio_mode,
+                "frame_count": len(meta.frames),
+                "created_at": meta.created_at,
+            }
+        except Exception:
+            meta_dict = {"meeting_id": bundle.root.name}
+
+        rows.append(
+            {
+                "bundle_dir": str(bundle.root),
+                "stage": status.stage if status else "",
+                "updated_at": status.updated_at if status else "",
+                "stats": status.stats if status else {},
+                "meta": meta_dict,
+            }
+        )
+
+    output_format = "json" if args.json else args.format
+    if output_format == "json":
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return 0
+
+    if not rows:
+        print("当前没有处于 ready_for_minutes 状态的待生成纪要数据包。")
+        return 0
+
+    print(f"{'会议目录':<32} {'时长':<8} {'帧数':<6} {'更新时间':<26} {'路径'}")
+    print("-" * 110)
+    for row in rows:
+        meta_info = row["meta"]
+        dur_str = format_mmss(float(meta_info.get("duration_sec", 0.0)))
+        frame_cnt = str(meta_info.get("frame_count", "-"))
+        print(
+            f"{meta_info.get('meeting_id', '-'):<32} "
+            f"{dur_str:<8} "
+            f"{frame_cnt:<6} "
+            f"{row.get('updated_at', '-'):<26} "
+            f"{row['bundle_dir']}"
+        )
+    return 0
+
+
+def _cmd_trigger_bot(args: argparse.Namespace, config: AppConfig) -> int:
+    return trigger_orca_bot(config)
+
+
+def _cmd_deferred_module(
+    module_name: str,
+    entry_func: str,
+    label: str,
+    args: argparse.Namespace,
+    config: AppConfig,
+) -> int:
+    try:
+        mod = importlib.import_module(module_name)
+    except ImportError:
+        print(
+            f"[{label}] 模块 `{module_name}` 尚未接入，将在实时采集与托盘阶段提供。",
+            file=sys.stderr,
+        )
+        return 2
+
+    func = getattr(mod, entry_func, None)
+    if not callable(func):
+        print(
+            f"[{label}] 模块 `{module_name}` 缺少入口函数 `{entry_func}`。",
+            file=sys.stderr,
+        )
+        return 2
+    return int(func(args, config) or 0)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="指定 config.toml 配置文件路径（默认自动查找项目根目录下的 config.toml）",
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="meeting-assistant",
+        description="会议纪要系统 CLI：历史视频导入、Gemini 多模态切片转写与 Orca Automation 联动",
+        parents=[common],
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # import-video
+    p_imp = subparsers.add_parser(
+        "import-video",
+        parents=[common],
+        help="导入历史 MP4 会议视频，提取压缩音轨并分块去重抽帧",
+    )
+    p_imp.add_argument("video_path", type=Path, help="源 MP4 视频路径")
+    p_imp.add_argument("--title", default="", help="可选会议标题（附加到目录名后）")
+    p_imp.add_argument("--transcribe", action="store_true", help="导入后立即执行 Gemini 多模态切片转写")
+    p_imp.add_argument("--trigger-bot", action="store_true", help="完成后触发 Orca Automation")
+    p_imp.add_argument("--force", action="store_true", help="强制重新抽帧/重跑转写，忽略已有缓存")
+    p_imp.set_defaults(handler=_cmd_import_video)
+
+    # transcribe
+    p_tr = subparsers.add_parser(
+        "transcribe",
+        parents=[common],
+        help="对已有会议数据包执行 Gemini 多模态切片转写与时间轴归并",
+    )
+    p_tr.add_argument("bundle_dir", type=Path, help="会议数据包目录路径")
+    p_tr.add_argument("--force", action="store_true", help="忽略已有切片缓存，强制重跑转写")
+    p_tr.add_argument("--trigger-bot", action="store_true", help="转写完成后触发 Orca Automation")
+    p_tr.set_defaults(handler=_cmd_transcribe)
+
+    # precheck
+    p_pre = subparsers.add_parser(
+        "precheck",
+        parents=[common],
+        help="检查是否存在 ready_for_minutes 数据包（有则输出路径并退出 0，无则静默退出 1）",
+    )
+    p_pre.set_defaults(handler=_cmd_precheck)
+
+    # claim-next
+    p_claim = subparsers.add_parser(
+        "claim-next",
+        parents=[common],
+        help="原子认领最早一个 ready_for_minutes 数据包并置为 generating_minutes",
+    )
+    p_claim.add_argument(
+        "--json",
+        action="store_true",
+        help="以 JSON 格式输出认领结果（无待处理时输出 null 并退出 0）",
+    )
+    p_claim.set_defaults(handler=_cmd_claim_next)
+
+    # list-pending
+    p_lp = subparsers.add_parser(
+        "list-pending",
+        parents=[common],
+        help="列出所有处于 ready_for_minutes 状态的待处理会议数据包",
+    )
+    p_lp.add_argument(
+        "--format",
+        choices=("table", "json"),
+        default="table",
+        help="输出格式（默认 table）",
+    )
+    p_lp.add_argument("--json", action="store_true", help="等同于 --format json")
+    p_lp.set_defaults(handler=_cmd_list_pending)
+
+    # trigger-bot
+    p_tb = subparsers.add_parser(
+        "trigger-bot",
+        parents=[common],
+        help="调用 Orca CLI 触发已配置的纪要生成 Automation",
+    )
+    p_tb.set_defaults(handler=_cmd_trigger_bot)
+
+    # record
+    p_rec = subparsers.add_parser(
+        "record",
+        parents=[common],
+        help="实时 WASAPI 双轨录音与窗口关键帧录制",
+    )
+    p_rec.add_argument("--title", default="", help="可选会议标题（附加到数据包目录名后）")
+    p_rec.add_argument(
+        "--duration",
+        type=float,
+        default=None,
+        help="可选定时录制秒数（到达后自动停录；不指定则进入控制台交互模式）",
+    )
+    p_rec.add_argument(
+        "--audio-mode",
+        choices=("dual_track", "remote_only"),
+        default=None,
+        help="覆盖配置中的音频录制模式（dual_track 或 remote_only）",
+    )
+    p_rec.add_argument(
+        "--no-transcribe",
+        action="store_true",
+        help="停录后跳过 Gemini 多模态转写，仅保存原始数据包",
+    )
+    p_rec.add_argument(
+        "--no-trigger",
+        action="store_true",
+        help="停录转写后跳过 Orca Automation 触发",
+    )
+    p_rec.set_defaults(
+        handler=lambda a, c: _cmd_deferred_module(
+            "meeting_assistant.recorder", "run_cli", "record", a, c
+        )
+    )
+
+    # tray
+    p_tray = subparsers.add_parser(
+        "tray",
+        parents=[common],
+        help="启动 Windows 系统托盘常驻助手与全局热键",
+    )
+    p_tray.add_argument(
+        "--self-test",
+        action="store_true",
+        help="自检模式：启动托盘、注册热键并渲染浮窗短暂展示后干净退出返回 0",
+    )
+    p_tray.add_argument(
+        "--self-test-sec",
+        type=float,
+        default=1.0,
+        help="自检模式停留秒数（默认 1.0 秒）",
+    )
+    p_tray.set_defaults(
+        handler=lambda a, c: _cmd_deferred_module(
+            "meeting_assistant.tray", "run_cli", "tray", a, c
+        )
+    )
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    _configure_stdio()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    config = load_config(args.config)
+    return int(args.handler(args, config))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,1144 @@
+"""核心管线单元测试：关键帧分块去重、时间轴跨片重叠去重、数据包状态流转与 CLI 预检。"""
+
+from __future__ import annotations
+
+import json
+import math
+import ssl
+import struct
+import subprocess
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import numpy as np
+import pytest
+from google.genai import errors as genai_errors
+from PIL import Image
+
+from meeting_assistant import transcriber as transcriber_mod
+from meeting_assistant.audio_capture import (
+    DriftCompensatedTrackWriter,
+    DualTrackAudioRecorder,
+    SessionClock,
+    transcode_pcm_bytes_to_opus,
+)
+from meeting_assistant.bundle import (
+    AudioFiles,
+    FrameEntry,
+    MarkEntry,
+    MeetingBundle,
+    MeetingMeta,
+    claim_next_pending_bundle,
+    scan_pending_bundles,
+)
+from meeting_assistant.cli import main as cli_main
+from meeting_assistant.config import PROJECT_ROOT, AppConfig, PathsConfig, load_config
+from meeting_assistant.frame_dedup import KeyframeDeduplicator
+from meeting_assistant.timeline_merger import (
+    AbsoluteUtterance,
+    ChunkResult,
+    ChunkTranscription,
+    MicTranscription,
+    MicUtterance,
+    ScreenFact,
+    Utterance,
+    merge_and_write_timeline,
+    merge_chunks,
+)
+from meeting_assistant.transcriber import (
+    API_HTTP_TIMEOUT_MS,
+    MAX_API_RETRIES,
+    _call_gemini_structured,
+    _transcribe_mic_track,
+    compute_chunk_window,
+    extract_speech_segments_from_silencedetect,
+    get_global_api_semaphore,
+    group_mic_speech_windows,
+    plan_chunks,
+    select_frames_for_chunk,
+    transcribe_bundle,
+    transcribe_live_mic_window,
+    transcribe_live_remote_window,
+)
+
+
+def _solid_image(width: int, height: int, gray: int) -> Image.Image:
+    arr = np.full((height, width, 3), gray, dtype=np.uint8)
+    return Image.fromarray(arr, mode="RGB")
+
+
+def _image_with_block_patch(
+    width: int,
+    height: int,
+    base_gray: int,
+    patch_gray: int,
+    *,
+    row_slice: slice,
+    col_slice: slice,
+) -> Image.Image:
+    arr = np.full((height, width, 3), base_gray, dtype=np.uint8)
+    arr[row_slice, col_slice, :] = patch_gray
+    return Image.fromarray(arr, mode="RGB")
+
+
+class TestKeyframeDeduplicator:
+    def test_black_frame_skipped_and_first_valid_saved(self, tmp_path: Path) -> None:
+        dedup = KeyframeDeduplicator(tmp_path / "frames")
+
+        black = _solid_image(320, 180, 2)
+        assert dedup.feed(black, offset_sec=0.0) is None
+        assert len(dedup.frames) == 0
+
+        first = _solid_image(320, 180, 120)
+        entry = dedup.feed(first, offset_sec=2.0)
+        assert entry is not None
+        assert entry.file == "f_0001_00m02s.webp"
+        assert (tmp_path / "frames" / entry.file).is_file()
+
+    def test_block_change_detection_and_stabilize_debounce(self, tmp_path: Path) -> None:
+        dedup = KeyframeDeduplicator(
+            tmp_path / "frames",
+            frame_stabilize_sec=1.5,
+            frame_min_gap_sec=5.0,
+            frame_diff_threshold=0.035,
+            frame_max_width=1920,
+        )
+
+        base = _solid_image(320, 180, 40)
+        # 仅修改左上 1/16 子块（全局差约 0.8/16 = 0.05，或更精细控制全局差 ~0.025 但单块差 ~0.4 -> 0.4*0.6=0.24 >= 0.035）
+        # 单块 4x4 之一高 45 宽 80：像素差 100/255 ≈ 0.392，全局均值差 0.392/16 ≈ 0.0245 (<0.035)，但子块得分 0.392*0.6 ≈ 0.235 (>=0.035)
+        local_changed_1 = _image_with_block_patch(
+            320, 180, 40, 140, row_slice=slice(0, 45), col_slice=slice(0, 80)
+        )
+        local_changed_2 = _image_with_block_patch(
+            320, 180, 40, 220, row_slice=slice(0, 45), col_slice=slice(0, 80)
+        )
+
+        # t=0s 首帧保存
+        e1 = dedup.feed(base, offset_sec=0.0)
+        assert e1 is not None
+
+        # t=4s 在 min_gap_sec(5s) 内，变化不触发
+        assert dedup.feed(local_changed_1, offset_sec=4.0) is None
+
+        # t=6s 超过 min_gap_sec，局部子块变化触发候选，但尚未停稳不立即落盘
+        assert dedup.feed(local_changed_1, offset_sec=6.0) is None
+
+        # t=8s 仍在滚动/变化（与上一帧差异大），继续等待防抖不落盘
+        assert dedup.feed(local_changed_2, offset_sec=8.0) is None
+
+        # t=10s 与上一帧一致（停稳）且距候选触发(6s) >= 1.5s -> 落盘清晰稳定帧
+        e2 = dedup.feed(local_changed_2, offset_sec=10.0)
+        assert e2 is not None
+        assert e2.file == "f_0002_00m10s.webp"
+        assert e2.diff_score >= 0.035
+
+    def test_mark_frame_immediate_and_flush_and_resize(self, tmp_path: Path) -> None:
+        dedup = KeyframeDeduplicator(
+            tmp_path / "frames",
+            frame_max_width=1920,
+            frame_min_gap_sec=5.0,
+            frame_stabilize_sec=1.5,
+        )
+
+        wide_img = _solid_image(2560, 1440, 80)
+        e1 = dedup.feed(wide_img, offset_sec=0.0)
+        assert e1 is not None
+        with Image.open(tmp_path / "frames" / e1.file) as saved:
+            assert saved.width == 1920
+            assert saved.height == 1080
+
+        # 距离首帧仅 1 秒且画面无变化，但 is_mark=True 必须无条件立即落盘
+        e_mark = dedup.feed(wide_img, offset_sec=1.0, is_mark=True)
+        assert e_mark is not None
+        assert e_mark.is_mark is True
+        assert e_mark.file == "f_0002_00m01s_MARK.webp"
+
+        # 触发候选后立即结束流，flush() 应收尾落盘
+        changed = _solid_image(320, 180, 200)
+        assert dedup.feed(changed, offset_sec=10.0) is None
+        e_flush = dedup.flush()
+        assert e_flush is not None
+        assert e_flush.file == "f_0003_00m10s.webp"
+
+
+class TestTimelineMergerAndPlanning:
+    def test_plan_chunks_overlap_and_tail_merge(self) -> None:
+        # 20分钟 -> 2片：0~720, 715~1200.0
+        plans = plan_chunks(1200.0, chunk_duration_sec=720, chunk_overlap_sec=5)
+        assert len(plans) == 2
+        assert (plans[0].start_sec, plans[0].end_sec) == (0.0, 720.0)
+        assert (plans[1].start_sec, plans[1].end_sec) == (715.0, 1200.0)
+
+        # 尾片 < 30s 合并入上一片
+        short_tail = plan_chunks(740.0, chunk_duration_sec=720, chunk_overlap_sec=5)
+        assert len(short_tail) == 1
+        assert (short_tail[0].start_sec, short_tail[0].end_sec) == (0.0, 740.0)
+
+    def test_merge_chunks_overlap_dedup_and_absolute_time(self, tmp_path: Path) -> None:
+        c0 = ChunkResult(
+            chunk_index=0,
+            start_sec=0.0,
+            end_sec=720.0,
+            audio_file="audio_chunk_000.ogg",
+            utterances=[
+                Utterance(
+                    rel_start_sec=10.0,
+                    rel_end_sec=18.0,
+                    speaker="Speaker 1",
+                    speaker_name_hint="Alice",
+                    text="今天重点评审一下 StreamFileParser 的流式解析改造方案。",
+                ),
+                # 落在 715~720 重叠区，且在片尾被轻微截断
+                Utterance(
+                    rel_start_sec=716.0,
+                    rel_end_sec=719.8,
+                    speaker="Speaker 2",
+                    text="那 PluginRegistry 的注册逻辑我们就放到",
+                ),
+            ],
+            screen_facts=[
+                ScreenFact(
+                    frame_file="f_0001_00m10s.webp",
+                    rel_offset_sec=10.0,
+                    scene_type="IDE代码",
+                    visible_identifiers=["StreamFileParser", "PluginRegistry"],
+                    summary="展示结构化文件解析器源码",
+                ),
+                ScreenFact(
+                    frame_file="f_0002_11m56s.webp",
+                    rel_offset_sec=716.0,
+                    scene_type="IDE代码",
+                    visible_identifiers=["PluginRegistry"],
+                    summary="切换至注册表实现",
+                ),
+            ],
+        )
+
+        c1 = ChunkResult(
+            chunk_index=1,
+            start_sec=715.0,
+            end_sec=1200.0,
+            audio_file="audio_chunk_001.ogg",
+            utterances=[
+                # 与上一片 716s 重叠但本片完整，应替换截断句而非重复输出
+                Utterance(
+                    rel_start_sec=1.0,
+                    rel_end_sec=7.5,
+                    speaker="Speaker 2",
+                    text="那 PluginRegistry 的注册逻辑我们就放到 SPI 扩展点里面统一托管。",
+                ),
+                Utterance(
+                    rel_start_sec=15.0,
+                    rel_end_sec=22.0,
+                    speaker="Speaker 1",
+                    text="可以，顺便把 SQLite 的兼容性单测补上。",
+                ),
+            ],
+            screen_facts=[
+                # 同一关键帧落在重叠区，应自动去重合并标识符
+                ScreenFact(
+                    frame_file="f_0002_11m56s.webp",
+                    rel_offset_sec=1.0,
+                    scene_type="IDE代码",
+                    visible_identifiers=["PluginRegistry", "PluginProvider"],
+                    summary="切换至注册表实现并展示 SPI Provider 接口定义",
+                ),
+            ],
+        )
+
+        meta = MeetingMeta(
+            meeting_id="2026-01-15_10-00-00",
+            duration_sec=1200.0,
+            source_type="imported_video",
+            audio_mode="single_mixed",
+            audio_files=AudioFiles(mix="audio_mix.opus"),
+            marks=[MarkEntry(offset_sec=12.0, note="核心接口评审", frame_file="f_0001_00m10s.webp")],
+            frames=[
+                FrameEntry(offset_sec=10.0, file="f_0001_00m10s.webp"),
+                FrameEntry(offset_sec=716.0, file="f_0002_11m56s.webp"),
+            ],
+        )
+        mic_utts = [
+            AbsoluteUtterance(
+                abs_start_sec=725.0,
+                abs_end_sec=728.0,
+                speaker="[我]",
+                text="好的，我记一下待办。",
+                source="mic",
+                chunk_index=0,
+            )
+        ]
+
+        merged = merge_chunks([c0, c1], meta=meta, mic_utterances=mic_utts)
+        # 共 4 条发言（c0第1句 + c1完整替换句 + mic句 + c1第2句），重叠截断句无重复
+        assert len(merged.utterances) == 4
+        assert merged.utterances[0].abs_start_sec == 10.0
+        assert merged.utterances[1].abs_start_sec == 716.0
+        assert "SPI 扩展点" in merged.utterances[1].text
+        assert merged.utterances[2].speaker == "[我]"
+        assert merged.utterances[3].abs_start_sec == 730.0
+
+        # 关键帧去重合并：2 张不重复，标识符去重汇总包含 3 个
+        assert len(merged.screen_facts) == 2
+        assert set(merged.visible_identifiers) == {
+            "StreamFileParser",
+            "PluginRegistry",
+            "PluginProvider",
+        }
+
+        bundle = MeetingBundle(tmp_path / "2026-01-15_10-00-00")
+        _, tl_path = merge_and_write_timeline(bundle, meta, [c0, c1], mic_utterances=mic_utts)
+        md = tl_path.read_text(encoding="utf-8")
+        assert "`StreamFileParser`" in md
+        assert "`PluginProvider`" in md
+        assert "[11:56-12:02]" in md
+        assert "frames/f_0002_11m56s.webp" in md
+        assert "[我]" in md
+
+    def test_select_frames_preserves_marks_under_limit(self) -> None:
+        frames = [
+            FrameEntry(offset_sec=float(i * 10), file=f"f_{i:04d}.webp", is_mark=(i in (2, 15)))
+            for i in range(20)
+        ]
+        chosen = select_frames_for_chunk(frames, 0.0, 200.0, max_frames=12)
+        assert len(chosen) == 12
+        chosen_files = {f.file for f in chosen}
+        assert "f_0002.webp" in chosen_files
+        assert "f_0015.webp" in chosen_files
+
+    def test_mic_vad_silencedetect_parsing(self) -> None:
+        stderr = "\n".join(
+            [
+                "[silencedetect @ 0x1] silence_start: 0.0",
+                "[silencedetect @ 0x1] silence_end: 5.0 | silence_duration: 5.0",
+                "[silencedetect @ 0x1] silence_start: 8.0",
+                "[silencedetect @ 0x1] silence_end: 9.0 | silence_duration: 1.0",
+                "[silencedetect @ 0x1] silence_start: 12.0",
+                "[silencedetect @ 0x1] silence_end: 30.0 | silence_duration: 18.0",
+                "[silencedetect @ 0x1] silence_start: 30.1",
+                "[silencedetect @ 0x1] silence_end: 40.0 | silence_duration: 9.9",
+            ]
+        )
+        # 5~8 与 9~12 扩边 0.3s 后间距 0.4s < 1.5s 应合并为 (4.7, 12.3)；30.0~30.1 扩边后 0.7s >= 0.5s 保留或检查
+        segs = extract_speech_segments_from_silencedetect(
+            stderr, total_duration=40.0, pad_sec=0.3, merge_gap_sec=1.5, min_duration_sec=0.8
+        )
+        assert segs == [(4.7, 12.3)]
+
+
+class TestBundleAndCliPrecheck:
+    def test_bundle_state_flow_and_precheck_exit_codes(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        records_root = tmp_path / "records"
+        records_root.mkdir()
+        (records_root / "_config").mkdir()
+
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text(
+            f"[paths]\nrecords_root = '{records_root}'\n\n[orca]\nautomation_id = ''\n",
+            encoding="utf-8",
+        )
+
+        # 初始无 ready_for_minutes -> precheck 静默退出码 1
+        rc = cli_main(["precheck", "--config", str(cfg_file)])
+        captured = capsys.readouterr()
+        assert rc == 1
+        assert captured.out == ""
+
+        # 创建一个 imported 数据包 -> precheck 仍为 1
+        b1 = MeetingBundle(records_root / "2026-01-15_10-00-00")
+        b1.write_meta(MeetingMeta(meeting_id="2026-01-15_10-00-00", duration_sec=60.0))
+        b1.write_status("imported", stats={"keyframe_count": 3})
+        assert cli_main(["precheck", "--config", str(cfg_file)]) == 1
+        assert capsys.readouterr().out == ""
+
+        # 流转到 transcribing -> ready_for_minutes，stats 应保留合并
+        b1.write_status("transcribing", stats={"chunk_count": 1})
+        st = b1.write_status("ready_for_minutes", stats={"utterance_count": 12})
+        assert st.stage == "ready_for_minutes"
+        assert st.stats["keyframe_count"] == 3
+        assert st.stats["utterance_count"] == 12
+        assert len(scan_pending_bundles(records_root)) == 1
+
+        # precheck 返回 0 并打印数据包路径
+        rc_ok = cli_main(["precheck", "--config", str(cfg_file)])
+        out_ok = capsys.readouterr().out.strip()
+        assert rc_ok == 0
+        assert out_ok == str(b1.root)
+
+        # list-pending --json 返回结构化 JSON
+        rc_lp = cli_main(["list-pending", "--json", "--config", str(cfg_file)])
+        lp_data = json.loads(capsys.readouterr().out)
+        assert rc_lp == 0
+        assert len(lp_data) == 1
+        assert lp_data[0]["meta"]["meeting_id"] == "2026-01-15_10-00-00"
+
+        # trigger-bot 未配置 automation_id 时安全跳过并返回 0
+        rc_tb = cli_main(["trigger-bot", "--config", str(cfg_file)])
+        assert rc_tb == 0
+        assert "跳过" in capsys.readouterr().out
+
+
+class TestMicBatchingAndGeminiRetry:
+    def test_group_mic_speech_windows_empty_and_merge_and_split(self) -> None:
+        # 空输入
+        assert group_mic_speech_windows([]) == []
+
+        # 近距离短句（间隔 <= 90s）合并为一个大块；超出 90s 长静音自动切分
+        segs = [
+            (10.0, 14.0),
+            (40.0, 45.0),   # 间隔 26s <= 90s -> 合并
+            (135.0, 140.0), # 间隔 90s <= 90s -> 合并，总长 130s <= 480s
+            (230.1, 235.0), # 间隔 90.1s > 90s -> 切分新大块
+            (260.0, 265.0), # 间隔 25s <= 90s -> 合并入第二大块
+        ]
+        windows = group_mic_speech_windows(segs, max_window_sec=480.0, max_internal_gap_sec=90.0)
+        assert windows == [(10.0, 140.0), (230.1, 265.0)]
+
+        # 间隔 <= 90s 但合并后总时长超过 max_window_sec(480s) 时自动切分
+        long_segs = [
+            (0.0, 5.0),
+            (80.0, 85.0),
+            (160.0, 165.0),
+            (240.0, 245.0),
+            (320.0, 325.0),
+            (400.0, 405.0),
+            (475.0, 480.0), # 总长 480s <= 480s -> 仍在第 1 大块
+            (490.0, 495.0), # 间隔 10s，但总长 495s > 480s -> 切分为第 2 大块
+        ]
+        long_windows = group_mic_speech_windows(
+            long_segs, max_window_sec=480.0, max_internal_gap_sec=90.0
+        )
+        assert long_windows == [(0.0, 480.0), (490.0, 495.0)]
+
+    def test_group_mic_speech_windows_85min_200_fragments_compressed(self) -> None:
+        # 模拟 85 分钟（5100s）会议中 200 个零碎发言（每 ~25.5s 出现一段 3s 发言）
+        fragments = [(round(i * 25.5, 2), round(i * 25.5 + 3.0, 2)) for i in range(200)]
+        windows = group_mic_speech_windows(fragments)
+        assert 1 <= len(windows) <= 15
+        for start_s, end_s in windows:
+            assert (end_s - start_s) <= 480.0 + 1e-6
+        assert windows[0][0] == 0.0
+        assert windows[-1][1] == fragments[-1][1]
+
+    def test_transcribe_mic_track_reuses_batch_cache_and_writes_segments(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bundle = MeetingBundle(tmp_path / "2026-01-15_10-30-00")
+        bundle.ensure_dirs()
+        mic_audio = bundle.root / "audio_mic.opus"
+        mic_audio.write_bytes(b"fake-mic-audio")
+
+        # 构造两段间隔 > 90s 的有声区间，对应 2 个大块：batch 0 (10~20s) 与 batch 1 (200~215s)
+        silencedetect_stderr = "\n".join(
+            [
+                "[silencedetect @ 0x1] silence_start: 0.0",
+                "[silencedetect @ 0x1] silence_end: 10.3 | silence_duration: 10.3",
+                "[silencedetect @ 0x1] silence_start: 19.7",
+                "[silencedetect @ 0x1] silence_end: 200.3 | silence_duration: 180.6",
+                "[silencedetect @ 0x1] silence_start: 214.7",
+                "[silencedetect @ 0x1] silence_end: 300.0 | silence_duration: 85.3",
+            ]
+        )
+
+        # 预置 mic_batch_000.json 模拟断点续传场景
+        cached_utt = AbsoluteUtterance(
+            abs_start_sec=11.0,
+            abs_end_sec=15.0,
+            speaker="[我]",
+            text="这是已缓存的第一大块发言。",
+            source="mic",
+            chunk_index=0,
+        )
+        (bundle.chunks_dir / "mic_batch_000.json").write_text(
+            json.dumps(
+                {
+                    "batch_index": 0,
+                    "start_sec": 10.0,
+                    "end_sec": 20.0,
+                    "audio_file": "mic_batch_000.ogg",
+                    "utterances": [cached_utt.model_dump()],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr=silencedetect_stderr)
+
+        sliced_files: list[str] = []
+
+        def fake_slice(
+            ffmpeg_path: Path, src_audio: Path, dst_audio: Path, start_sec: float, duration_sec: float
+        ) -> Path:
+            sliced_files.append(dst_audio.name)
+            dst_audio.write_bytes(b"fake-ogg-chunk")
+            return dst_audio
+
+        called_audios: list[str] = []
+
+        def fake_call_gemini(**kwargs: Any) -> MicTranscription:
+            called_audios.append(Path(kwargs["audio_path"]).name)
+            return MicTranscription(
+                utterances=[
+                    MicUtterance(
+                        rel_start_sec=2.0,
+                        rel_end_sec=6.5,
+                        text="这是第二大块新转写的发言。",
+                    )
+                ]
+            )
+
+        monkeypatch.setattr(transcriber_mod.subprocess, "run", fake_run)
+        monkeypatch.setattr(transcriber_mod, "_slice_audio_ogg", fake_slice)
+        monkeypatch.setattr(transcriber_mod, "_call_gemini_structured", fake_call_gemini)
+
+        cfg = AppConfig()
+        cfg.transcribe.max_concurrency = 2
+
+        result = _transcribe_mic_track(
+            bundle=bundle,
+            mic_audio=mic_audio,
+            total_duration=300.0,
+            glossary_text="",
+            config=cfg,
+            api_key="test-key",
+            force=False,
+        )
+
+        # batch 0 已命中缓存应被跳过，仅切片并请求 batch 1
+        assert sliced_files == ["mic_batch_001.ogg"]
+        assert called_audios == ["mic_batch_001.ogg"]
+        assert len(result) == 2
+        assert result[0].text == "这是已缓存的第一大块发言。"
+        assert result[0].abs_start_sec == 11.0
+        assert result[1].text == "这是第二大块新转写的发言。"
+        assert result[1].abs_start_sec == 202.0
+        assert result[1].chunk_index == 1
+
+        # 核验批次缓存与汇总缓存均已落盘
+        batch1_data = json.loads((bundle.chunks_dir / "mic_batch_001.json").read_text(encoding="utf-8"))
+        assert batch1_data["batch_index"] == 1
+        assert batch1_data["start_sec"] == 200.0
+        assert batch1_data["end_sec"] == 215.0
+        assert len(batch1_data["utterances"]) == 1
+
+        merged_raw = json.loads((bundle.chunks_dir / "mic_segments.json").read_text(encoding="utf-8"))
+        assert len(merged_raw) == 2
+
+    def test_call_gemini_rebuilds_client_on_ssl_eof_and_succeeds(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        audio_path = tmp_path / "mic_batch_000.ogg"
+        audio_path.write_bytes(b"fake-opus-bytes")
+
+        assert MAX_API_RETRIES >= 5
+        assert API_HTTP_TIMEOUT_MS == 300_000
+
+        created_clients: list[Any] = []
+        sleep_calls: list[float] = []
+
+        class FakeClient:
+            def __init__(self, *, api_key: str, http_options: Any = None) -> None:
+                self.api_key = api_key
+                self.http_options = http_options
+                self.closed = False
+                self.attempt_no = len(created_clients) + 1
+                created_clients.append(self)
+                self.models = SimpleNamespace(generate_content=self._generate_content)
+                self.files = SimpleNamespace(delete=lambda **kw: None)
+
+            def _generate_content(self, **kwargs: Any) -> Any:
+                if self.attempt_no <= 2:
+                    raise ssl.SSLEOFError(8, "EOF occurred in violation of protocol")
+                return SimpleNamespace(
+                    parsed=MicTranscription(
+                        utterances=[MicUtterance(rel_start_sec=0.5, rel_end_sec=2.0, text="重试后成功")]
+                    )
+                )
+
+            def close(self) -> None:
+                self.closed = True
+
+        monkeypatch.setattr(transcriber_mod.genai, "Client", FakeClient)
+        monkeypatch.setattr(transcriber_mod.time, "sleep", lambda sec: sleep_calls.append(sec))
+
+        res = _call_gemini_structured(
+            api_key="secret-api-key",
+            model_name="gemini-3.8-flash",
+            prompt_text="请转写",
+            audio_path=audio_path,
+            frame_items=[],
+            schema_cls=MicTranscription,
+        )
+
+        assert isinstance(res, MicTranscription)
+        assert len(res.utterances) == 1
+        assert res.utterances[0].text == "重试后成功"
+        # 共 3 次尝试，每次重建独立 Client 并配置 300_000ms 超时，且均在 finally 关闭
+        assert len(created_clients) == 3
+        assert len({id(c) for c in created_clients}) == 3
+        assert all(c.closed for c in created_clients)
+        assert all(c.http_options.timeout == 300_000 for c in created_clients)
+        assert len(sleep_calls) == 2
+        assert all(0.0 < s <= 30.0 for s in sleep_calls)
+
+    @pytest.mark.parametrize("status_code", [401, 404])
+    def test_call_gemini_fails_fast_on_non_retryable_client_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status_code: int
+    ) -> None:
+        audio_path = tmp_path / "mic_batch_000.ogg"
+        audio_path.write_bytes(b"fake-opus-bytes")
+
+        created_clients: list[Any] = []
+        sleep_calls: list[float] = []
+
+        class FailingClient:
+            def __init__(self, *, api_key: str, http_options: Any = None) -> None:
+                self.closed = False
+                created_clients.append(self)
+                self.models = SimpleNamespace(generate_content=self._generate_content)
+                self.files = SimpleNamespace(delete=lambda **kw: None)
+
+            def _generate_content(self, **kwargs: Any) -> Any:
+                raise genai_errors.ClientError(
+                    status_code, {"error": {"message": f"http {status_code} secret-api-key"}}
+                )
+
+            def close(self) -> None:
+                self.closed = True
+
+        monkeypatch.setattr(transcriber_mod.genai, "Client", FailingClient)
+        monkeypatch.setattr(transcriber_mod.time, "sleep", lambda sec: sleep_calls.append(sec))
+
+        with pytest.raises(RuntimeError) as exc_info:
+            _call_gemini_structured(
+                api_key="secret-api-key",
+                model_name="gemini-3.8-flash",
+                prompt_text="请转写",
+                audio_path=audio_path,
+                frame_items=[],
+                schema_cls=MicTranscription,
+            )
+
+        assert "不可重试错误" in str(exc_info.value)
+        assert "secret-api-key" not in str(exc_info.value)
+        assert "[REDACTED]" in str(exc_info.value)
+        assert len(created_clients) == 1
+        assert created_clients[0].closed is True
+        assert sleep_calls == []
+
+    def test_call_gemini_retries_on_429_client_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        audio_path = tmp_path / "mic_batch_000.ogg"
+        audio_path.write_bytes(b"fake-opus-bytes")
+
+        created_clients: list[Any] = []
+        sleep_calls: list[float] = []
+
+        class RateLimitedClient:
+            def __init__(self, *, api_key: str, http_options: Any = None) -> None:
+                self.closed = False
+                self.attempt_no = len(created_clients) + 1
+                created_clients.append(self)
+                self.models = SimpleNamespace(generate_content=self._generate_content)
+                self.files = SimpleNamespace(delete=lambda **kw: None)
+
+            def _generate_content(self, **kwargs: Any) -> Any:
+                if self.attempt_no == 1:
+                    raise genai_errors.ClientError(429, {"error": {"message": "rate limited"}})
+                return SimpleNamespace(
+                    parsed=MicTranscription(
+                        utterances=[MicUtterance(rel_start_sec=0.0, rel_end_sec=1.0, text="限流后恢复")]
+                    )
+                )
+
+            def close(self) -> None:
+                self.closed = True
+
+        monkeypatch.setattr(transcriber_mod.genai, "Client", RateLimitedClient)
+        monkeypatch.setattr(transcriber_mod.time, "sleep", lambda sec: sleep_calls.append(sec))
+
+        res = _call_gemini_structured(
+            api_key="secret-api-key",
+            model_name="gemini-3.8-flash",
+            prompt_text="请转写",
+            audio_path=audio_path,
+            frame_items=[],
+            schema_cls=MicTranscription,
+        )
+
+        assert res.utterances[0].text == "限流后恢复"
+        assert len(created_clients) == 2
+        assert all(c.closed for c in created_clients)
+        assert len(sleep_calls) == 1
+
+
+class TestPhase1LiveWindowSemaphoreAndAtomicClaim:
+    def test_transcribe_config_phase1_defaults(self) -> None:
+        cfg = AppConfig()
+        assert cfg.transcribe.chunk_duration_sec == 480
+        assert cfg.transcribe.chunk_overlap_sec == 5
+        assert cfg.transcribe.live_transcribe_enabled is True
+        assert cfg.transcribe.max_concurrent_meetings == 3
+        assert cfg.transcribe.global_max_api_concurrency == 6
+
+        project_cfg = load_config(Path(__file__).resolve().parent.parent / "config.example.toml")
+        assert project_cfg.transcribe.chunk_duration_sec == 480
+        assert project_cfg.transcribe.chunk_overlap_sec == 5
+        assert project_cfg.transcribe.live_transcribe_enabled is True
+        assert project_cfg.transcribe.max_concurrent_meetings == 3
+        assert project_cfg.transcribe.global_max_api_concurrency == 6
+        assert project_cfg.orca.automation_id == ""
+        assert not project_cfg.paths.records_root.is_absolute()
+
+    def test_paths_config_sanitized_defaults_and_which_resolution(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("ORCA_CLI_COMMAND", raising=False)
+        monkeypatch.delenv("LOCALAPPDATA", raising=False)
+        monkeypatch.setattr(
+            "meeting_assistant.config.shutil.which",
+            lambda name: r"C:\tools\bin\ffmpeg.exe" if name == "ffmpeg" else None,
+        )
+
+        defaults = PathsConfig()
+        assert defaults.records_root == PROJECT_ROOT / "records"
+        assert defaults.glossary_path == PROJECT_ROOT / "records" / "_config" / "glossary.md"
+        assert (
+            defaults.template_path
+            == PROJECT_ROOT / "records" / "_config" / "templates" / "default.md"
+        )
+
+        assert defaults.ffmpeg_path == Path(r"C:\tools\bin\ffmpeg.exe")
+        assert defaults.orca_cli_path == Path("orca")
+
+        explicit = PathsConfig(ffmpeg_path=r"C:\custom\ffmpeg.exe")
+        assert explicit.ffmpeg_path == Path(r"C:\custom\ffmpeg.exe")
+
+    def test_lockless_pcm_read_before_close_and_transcode_to_opus(self, tmp_path: Path) -> None:
+        sample_rate = 16000
+        channels = 2
+        wav_path = tmp_path / "live_remote.wav"
+        writer = DriftCompensatedTrackWriter(
+            wav_path,
+            sample_rate=sample_rate,
+            channels=channels,
+            sample_width=2,
+        )
+
+        # 生成 3 秒确定性 s16le 立体声 PCM（每秒 440Hz/880Hz 不同振幅便于逐字节校验）
+        total_sec = 3
+        total_frames = sample_rate * total_sec
+        samples: list[int] = []
+        for idx in range(total_frames):
+            left = int(12000 * math.sin(2.0 * math.pi * 440.0 * idx / sample_rate))
+            right = int(8000 * math.cos(2.0 * math.pi * 660.0 * idx / sample_rate))
+            samples.append(left)
+            samples.append(right)
+        full_pcm = struct.pack(f"<{len(samples)}h", *samples)
+
+        try:
+            # 分段写入 3 秒数据，此时故意不调用 writer.close()
+            step_frames = sample_rate // 10  # 100ms
+            bytes_per_step = step_frames * writer.bytes_per_frame
+            for step_idx in range(total_sec * 10):
+                chunk = full_pcm[step_idx * bytes_per_step : (step_idx + 1) * bytes_per_step]
+                writer.write_pcm(chunk, target_elapsed_sec=(step_idx + 1) * 0.1)
+
+            assert writer.written_duration_sec == pytest.approx(3.0, abs=1e-4)
+
+            # 在 WAV 句柄尚未 close() 前精确读取 [0.5s, 2.25s] 区间字节并逐字节比对
+            pcm_slice = writer.read_pcm_range(0.5, 2.25)
+            start_byte = int(round(0.5 * sample_rate)) * writer.bytes_per_frame
+            end_byte = int(round(2.25 * sample_rate)) * writer.bytes_per_frame
+            assert pcm_slice == full_pcm[start_byte:end_byte]
+
+            # 通过 DualTrackAudioRecorder 实时只读访问器读取同样区间
+            cfg = load_config()
+            recorder = DualTrackAudioRecorder(
+                tmp_path,
+                ffmpeg_path=cfg.paths.ffmpeg_path,
+                audio_mode="remote_only",
+                clock=SessionClock(),
+            )
+            recorder._remote_writer = writer
+            assert recorder.get_written_duration_sec() == pytest.approx(3.0, abs=1e-4)
+            r_pcm, r_sr, r_ch = recorder.read_remote_pcm_range(0.5, 2.25)
+            assert (r_sr, r_ch) == (sample_rate, channels)
+            assert r_pcm == pcm_slice
+            assert recorder.read_mic_pcm_range(0.5, 2.25) is None
+
+            # 实际调用 ffmpeg 管道将读取到的裸 PCM 压出有效非空 Opus (.ogg) 文件
+            ffmpeg_path = cfg.paths.ffmpeg_path
+            assert ffmpeg_path.is_file(), f"缺少本机 ffmpeg：{ffmpeg_path}"
+            opus_out = tmp_path / "chunks" / "audio_chunk_000.ogg"
+            res_path = transcode_pcm_bytes_to_opus(
+                pcm_slice,
+                sample_rate=sample_rate,
+                channels=channels,
+                opus_path=opus_out,
+                ffmpeg_path=ffmpeg_path,
+            )
+            assert res_path == opus_out
+            assert opus_out.is_file()
+            raw_opus = opus_out.read_bytes()
+            assert len(raw_opus) > 100
+            assert raw_opus.startswith(b"OggS")
+        finally:
+            writer.close()
+
+    def test_live_window_cache_reuse_and_short_tail_preservation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 模拟 2.15 个窗口（chunk_duration=100, overlap=5 -> 窗0: 0~100, 窗1: 95~195, 总长 215 -> 尾片 20s < 30s）
+        bundle = MeetingBundle(tmp_path / "2026-01-15_16-00-00")
+        bundle.ensure_dirs()
+        (bundle.root / "audio_remote.opus").write_bytes(b"OggS-remote-full")
+        (bundle.root / "audio_mic.opus").write_bytes(b"OggS-mic-full")
+
+        # 写入 3 张关键帧分别落在窗 0、窗 1、短尾片窗 2
+        frames = [
+            FrameEntry(offset_sec=20.0, file="f_0001_00m20s.webp"),
+            FrameEntry(offset_sec=120.0, file="f_0002_02m00s.webp"),
+            FrameEntry(offset_sec=205.0, file="f_0003_03m25s.webp"),
+        ]
+        for fr in frames:
+            (bundle.frames_dir / fr.file).write_bytes(b"fake-webp")
+
+        meta = MeetingMeta(
+            meeting_id="2026-01-15_16-00-00",
+            duration_sec=215.0,
+            source_type="live",
+            audio_mode="dual_track",
+            audio_files=AudioFiles(remote="audio_remote.opus", mic="audio_mic.opus"),
+            chunk_duration_sec=100.0,
+            chunk_overlap_sec=5.0,
+            frames=frames,
+        )
+        bundle.write_meta(meta)
+
+        cfg = AppConfig()
+        cfg.transcribe.chunk_duration_sec = 480  # 故意与 meta 不同，验证 meta 锁定的窗口步长生效
+        cfg.transcribe.chunk_overlap_sec = 5
+        cfg.transcribe.max_concurrency = 2
+
+        win0 = compute_chunk_window(0, chunk_duration_sec=100.0, chunk_overlap_sec=5.0)
+        win1 = compute_chunk_window(1, chunk_duration_sec=100.0, chunk_overlap_sec=5.0)
+        assert (win0.start_sec, win0.end_sec) == (0.0, 100.0)
+        assert (win1.start_sec, win1.end_sec) == (95.0, 195.0)
+
+        api_calls: list[tuple[str, str]] = []
+
+        def fake_silencedetect(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            # 每个麦克风窗口都在片内 5s~12s 有一段清晰发言
+            stderr = "\n".join(
+                [
+                    "[silencedetect @ 0x1] silence_start: 0.0",
+                    "[silencedetect @ 0x1] silence_end: 5.3 | silence_duration: 5.3",
+                    "[silencedetect @ 0x1] silence_start: 11.7",
+                    "[silencedetect @ 0x1] silence_end: 100.0 | silence_duration: 88.3",
+                ]
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr=stderr)
+
+        def fake_slice(
+            ffmpeg_path: Path, src_audio: Path, dst_audio: Path, start_sec: float, duration_sec: float
+        ) -> Path:
+            dst_audio.write_bytes(f"slice:{dst_audio.name}:{start_sec:.1f}:{duration_sec:.1f}".encode())
+            return dst_audio
+
+        def fake_call_gemini(**kwargs: Any) -> Any:
+            audio_name = Path(kwargs["audio_path"]).name
+            schema_cls = kwargs["schema_cls"]
+            api_calls.append((schema_cls.__name__, audio_name))
+            if schema_cls is ChunkTranscription:
+                if "000" in audio_name:
+                    return ChunkTranscription(
+                        utterances=[
+                            Utterance(rel_start_sec=10.0, rel_end_sec=15.0, speaker="Speaker 1", text="窗口零远端发言。")
+                        ]
+                    )
+                if "001" in audio_name:
+                    return ChunkTranscription(
+                        utterances=[
+                            Utterance(rel_start_sec=20.0, rel_end_sec=25.0, speaker="Speaker 1", text="窗口一远端发言。")
+                        ]
+                    )
+                return ChunkTranscription(
+                    utterances=[
+                        Utterance(rel_start_sec=15.0, rel_end_sec=22.0, speaker="Speaker 2", text="短尾片最后十几秒的关键结论。")
+                    ]
+                )
+            if "000" in audio_name:
+                return MicTranscription(
+                    utterances=[MicUtterance(rel_start_sec=1.0, rel_end_sec=3.0, text="窗口零我的发言。")]
+                )
+            if "001" in audio_name:
+                return MicTranscription(
+                    utterances=[MicUtterance(rel_start_sec=1.0, rel_end_sec=3.0, text="窗口一我的发言。")]
+                )
+            return MicTranscription(
+                utterances=[MicUtterance(rel_start_sec=1.0, rel_end_sec=3.5, text="短尾片最后几秒我的补充。")]
+            )
+
+        monkeypatch.setattr(transcriber_mod.subprocess, "run", fake_silencedetect)
+        monkeypatch.setattr(transcriber_mod, "_slice_audio_ogg", fake_slice)
+        monkeypatch.setattr(transcriber_mod, "_call_gemini_structured", fake_call_gemini)
+        monkeypatch.setattr(transcriber_mod, "get_gemini_api_key", lambda: "test-key")
+
+        # 阶段 1：模拟会议进行中，实时预解析第 0 窗与第 1 窗
+        for plan in (win0, win1):
+            remote_ogg = bundle.chunks_dir / f"audio_chunk_{plan.index:03d}.ogg"
+            remote_ogg.write_bytes(b"OggS-live-remote")
+            transcribe_live_remote_window(
+                plan=plan,
+                bundle=bundle,
+                frames=frames,
+                chunk_audio_path=remote_ogg,
+                glossary_text="",
+                config=cfg,
+                api_key="test-key",
+            )
+            mic_ogg = bundle.chunks_dir / f"mic_window_{plan.index:03d}.ogg"
+            mic_ogg.write_bytes(b"OggS-live-mic")
+            transcribe_live_mic_window(
+                plan=plan,
+                bundle=bundle,
+                window_audio_path=mic_ogg,
+                glossary_text="",
+                config=cfg,
+                api_key="test-key",
+            )
+
+        assert (bundle.chunks_dir / "remote_000.json").is_file()
+        assert (bundle.chunks_dir / "remote_001.json").is_file()
+        assert (bundle.chunks_dir / "mic_window_000.json").is_file()
+        assert (bundle.chunks_dir / "mic_window_001.json").is_file()
+
+        # 清空计数，进入阶段 2：停录后执行 transcribe_bundle 收尾
+        api_calls.clear()
+        _, merged = transcribe_bundle(bundle.root, cfg, force=False)
+
+        # 第 0、1 窗必须 100% 命中缓存，仅对第 2 窗短尾片调用 1 次远端 + 1 次麦克风 API
+        remote_calls = [name for cls_name, name in api_calls if cls_name == "ChunkTranscription"]
+        mic_calls = [name for cls_name, name in api_calls if cls_name == "MicTranscription"]
+        assert remote_calls == ["audio_chunk_002.ogg"]
+        assert mic_calls == ["mic_window_002_speech.ogg"]
+
+        # 验证三窗发言（尤其是最后十几秒短尾片）全部完整归并进时间轴
+        all_texts = [u.text for u in merged.utterances]
+        assert "窗口零远端发言。" in all_texts
+        assert "窗口一远端发言。" in all_texts
+        assert "短尾片最后十几秒的关键结论。" in all_texts
+        assert "窗口零我的发言。" in all_texts
+        assert "窗口一我的发言。" in all_texts
+        assert "短尾片最后几秒我的补充。" in all_texts
+
+        tail_remote = [u for u in merged.utterances if u.text == "短尾片最后十几秒的关键结论。"][0]
+        assert tail_remote.abs_start_sec == pytest.approx(205.0, abs=0.1)
+        assert bundle.read_status() is not None
+        assert bundle.read_status().stage == "ready_for_minutes"  # type: ignore[union-attr]
+
+    def test_live_mic_window_full_silence_zero_api_calls(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bundle = MeetingBundle(tmp_path / "2026-01-15_16-10-00")
+        bundle.ensure_dirs()
+        win_audio = bundle.chunks_dir / "mic_window_000.ogg"
+        win_audio.write_bytes(b"OggS-silent")
+
+        plan = compute_chunk_window(0, chunk_duration_sec=480.0, chunk_overlap_sec=5.0)
+        full_silence_stderr = (
+            "[silencedetect @ 0x1] silence_start: 0.0\n"
+            "[silencedetect @ 0x1] silence_end: 480.0 | silence_duration: 480.0\n"
+        )
+
+        api_called = False
+
+        def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr=full_silence_stderr)
+
+        def fail_if_called(**kwargs: Any) -> Any:
+            nonlocal api_called
+            api_called = True
+            raise AssertionError("全静音麦克风窗口不应调用 Gemini API")
+
+        monkeypatch.setattr(transcriber_mod.subprocess, "run", fake_run)
+        monkeypatch.setattr(transcriber_mod, "_call_gemini_structured", fail_if_called)
+
+        utts = transcribe_live_mic_window(
+            plan=plan,
+            bundle=bundle,
+            window_audio_path=win_audio,
+            glossary_text="",
+            config=AppConfig(),
+            api_key="test-key",
+        )
+
+        assert utts == []
+        assert api_called is False
+        cache_file = bundle.chunks_dir / "mic_window_000.json"
+        assert cache_file.is_file()
+        cached = json.loads(cache_file.read_text(encoding="utf-8"))
+        assert cached["window_index"] == 0
+        assert cached["start_sec"] == 0.0
+        assert cached["end_sec"] == 480.0
+        assert cached["utterances"] == []
+
+    def test_global_api_semaphore_caps_concurrent_in_flight_calls(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        audio_path = tmp_path / "chunk.ogg"
+        audio_path.write_bytes(b"fake-opus")
+
+        limit = 3
+        total_workers = 8
+        get_global_api_semaphore(limit)
+
+        state_lock = threading.Lock()
+        in_flight = 0
+        peak_in_flight = 0
+        completed = 0
+
+        class SlowClient:
+            def __init__(self, *, api_key: str, http_options: Any = None) -> None:
+                self.models = SimpleNamespace(generate_content=self._generate_content)
+                self.files = SimpleNamespace(delete=lambda **kw: None)
+
+            def _generate_content(self, **kwargs: Any) -> Any:
+                nonlocal in_flight, peak_in_flight, completed
+                with state_lock:
+                    in_flight += 1
+                    peak_in_flight = max(peak_in_flight, in_flight)
+                try:
+                    time.sleep(0.08)
+                finally:
+                    with state_lock:
+                        in_flight -= 1
+                        completed += 1
+                return SimpleNamespace(
+                    parsed=MicTranscription(
+                        utterances=[MicUtterance(rel_start_sec=0.0, rel_end_sec=1.0, text="ok")]
+                    )
+                )
+
+            def close(self) -> None:
+                return None
+
+        monkeypatch.setattr(transcriber_mod.genai, "Client", SlowClient)
+
+        def _invoke(i: int) -> str:
+            res = _call_gemini_structured(
+                api_key="secret",
+                model_name="gemini-3.8-flash",
+                prompt_text=f"req-{i}",
+                audio_path=audio_path,
+                frame_items=[],
+                schema_cls=MicTranscription,
+                global_api_concurrency=limit,
+            )
+            return res.utterances[0].text
+
+        try:
+            with ThreadPoolExecutor(max_workers=total_workers) as pool:
+                results = list(pool.map(_invoke, range(total_workers)))
+
+            assert results == ["ok"] * total_workers
+            assert completed == total_workers
+            assert 1 <= peak_in_flight <= limit
+        finally:
+            get_global_api_semaphore(AppConfig().transcribe.global_max_api_concurrency)
+
+    def test_claim_next_pending_bundle_concurrent_race_and_cli(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        records_root = tmp_path / "records"
+        records_root.mkdir()
+        (records_root / "_config").mkdir()
+
+        # 准备 2 个待处理数据包（按时间顺序）+ 1 个已处理数据包
+        b1 = MeetingBundle(records_root / "2026-01-15_09-00-00")
+        b1.write_meta(MeetingMeta(meeting_id="2026-01-15_09-00-00", duration_sec=60.0))
+        b1.write_status("ready_for_minutes", stats={"utterance_count": 10})
+
+        b2 = MeetingBundle(records_root / "2026-01-15_10-00-00")
+        b2.write_meta(MeetingMeta(meeting_id="2026-01-15_10-00-00", duration_sec=120.0))
+        b2.write_status("ready_for_minutes", stats={"utterance_count": 20})
+
+        b_done = MeetingBundle(records_root / "2026-01-15_08-00-00")
+        b_done.write_meta(MeetingMeta(meeting_id="2026-01-15_08-00-00", duration_sec=30.0))
+        b_done.write_status("done")
+
+        # 6 个并发线程同时抢认领，必须严格恰好 2 个成功且不重复，其余 4 个返回 None
+        barrier = threading.Barrier(6)
+
+        def _worker(_idx: int) -> Path | None:
+            barrier.wait()
+            claimed = claim_next_pending_bundle(records_root)
+            return claimed.root if claimed is not None else None
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            outcomes = list(pool.map(_worker, range(6)))
+
+        claimed_paths = [p for p in outcomes if p is not None]
+        none_count = sum(1 for p in outcomes if p is None)
+        assert len(claimed_paths) == 2
+        assert none_count == 4
+        assert set(claimed_paths) == {b1.root, b2.root}
+
+        # 认领后状态原子更新为 generating_minutes，并保留原有 stats
+        st1 = b1.read_status()
+        st2 = b2.read_status()
+        assert st1 is not None and st1.stage == "generating_minutes"
+        assert st1.stats["utterance_count"] == 10
+        assert st2 is not None and st2.stage == "generating_minutes"
+        assert st2.stats["utterance_count"] == 20
+
+        # 验证 CLI claim-next（普通模式 & --json 模式）
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text(
+            f"[paths]\nrecords_root = '{records_root}'\n",
+            encoding="utf-8",
+        )
+
+        # 无待处理时：--json 输出 null 退出 0，普通模式静默退出 1
+        rc_empty_json = cli_main(["claim-next", "--json", "--config", str(cfg_file)])
+        assert rc_empty_json == 0
+        assert capsys.readouterr().out.strip() == "null"
+
+        rc_empty_plain = cli_main(["claim-next", "--config", str(cfg_file)])
+        assert rc_empty_plain == 1
+        assert capsys.readouterr().out == ""
+
+        # 新增第 3、4 个待处理包：验证 CLI 升序认领
+        b3 = MeetingBundle(records_root / "2026-01-15_11-00-00")
+        b3.write_meta(MeetingMeta(meeting_id="2026-01-15_11-00-00", duration_sec=45.0))
+        b3.write_status("ready_for_minutes")
+
+        b4 = MeetingBundle(records_root / "2026-01-15_12-00-00")
+        b4.write_meta(MeetingMeta(meeting_id="2026-01-15_12-00-00", duration_sec=50.0))
+        b4.write_status("ready_for_minutes")
+
+        rc_json = cli_main(["claim-next", "--json", "--config", str(cfg_file)])
+        assert rc_json == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload == {
+            "bundle_dir": str(b3.root),
+            "meeting_id": "2026-01-15_11-00-00",
+            "stage": "generating_minutes",
+        }
+
+        rc_plain = cli_main(["claim-next", "--config", str(cfg_file)])
+        assert rc_plain == 0
+        assert capsys.readouterr().out.strip() == str(b4.root)
+        assert b4.read_status() is not None and b4.read_status().stage == "generating_minutes"  # type: ignore[union-attr]

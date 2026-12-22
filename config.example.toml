@@ -1,0 +1,43 @@
+[paths]
+# 会议记录与纪要输出根目录（按需修改为你的本地目录）
+records_root = './records'
+# 可选：参会人名与专有术语词表路径
+glossary_path = './records/_config/glossary.md'
+# 可选：自定义会议纪要章节模板路径
+template_path = './records/_config/templates/default.md'
+# ffmpeg / ffprobe 可执行文件路径（如已加入系统 PATH，保持默认即可）
+ffmpeg_path = 'ffmpeg'
+ffprobe_path = 'ffprobe'
+# Orca CLI 路径（如已加入系统 PATH 或已设置 ORCA_CLI_COMMAND 环境变量，保持默认即可）
+orca_cli_path = 'orca'
+
+[capture]
+audio_mode = "dual_track"
+capture_target = "auto"
+frame_sample_interval_sec = 2.0
+frame_stabilize_sec = 1.5
+frame_min_gap_sec = 5.0
+frame_diff_threshold = 0.035
+frame_max_width = 1920
+frame_webp_quality = 90
+hotkey_toggle = "alt+shift+r"
+hotkey_mark = "ctrl+shift+m"
+hotkey_pause = "ctrl+shift+p"
+overlay_exclude_from_capture = true
+
+[transcribe]
+gemini_model = "gemini-3.8-flash"
+chunk_duration_sec = 480
+chunk_overlap_sec = 5
+max_concurrency = 3
+live_transcribe_enabled = true
+max_concurrent_meetings = 3
+global_max_api_concurrency = 6
+mic_vad_noise_db = -35
+mic_vad_min_silence_sec = 1.2
+mic_merge_gap_sec = 1.5
+
+[orca]
+# 填入你在 Orca 中创建的会议纪要 Automation ID；留空则仅本地转写，不自动触发 Orca
+automation_id = ""
+auto_trigger = true
