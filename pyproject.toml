@@ -9,6 +9,7 @@ description = "会议纪要系统：音视频采集、历史 MP4 导入、Gemini
 requires-python = ">=3.12"
 dependencies = [
     "google-genai>=1.0.0",
+    "requests>=2.31.0",
     "pydantic>=2.0.0",
     "pillow>=10.0.0",
     "numpy>=1.26.0",

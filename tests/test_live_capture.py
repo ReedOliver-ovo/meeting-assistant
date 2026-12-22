@@ -25,6 +25,7 @@ from meeting_assistant.bundle import MeetingBundle
 from meeting_assistant.config import (
     AppConfig,
     CaptureConfig,
+    MinutesConfig,
     OrcaConfig,
     PathsConfig,
     TranscribeConfig,
@@ -788,7 +789,7 @@ class TestLiveRecordingSession:
             def _run_finalize() -> None:
                 try:
                     process_pending_recording(
-                        pending, auto_transcribe=True, auto_trigger=False
+                        pending, auto_transcribe=True, auto_trigger=False, auto_minutes=False
                     )
                 except Exception as exc:
                     bg_errors.append(exc)
@@ -813,6 +814,81 @@ class TestLiveRecordingSession:
             release_win2.set()
             if session.state in ("recording", "paused"):
                 session.stop(auto_transcribe=False, auto_trigger=False)
+
+    def test_process_pending_recording_auto_local_minutes_and_stage_callback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import meeting_assistant.cli as cli_mod
+        import meeting_assistant.recorder as rec_mod
+
+        def _make_pending(cfg: AppConfig, title: str) -> PendingFinalization:
+            session = LiveRecordingSession(
+                cfg,
+                capturer=_DummyCapturer(),  # type: ignore[arg-type]
+                audio_recorder_factory=_DummyAudioRecorder,  # type: ignore[arg-type]
+                live_transcribe_enabled=False,
+            )
+            session.start(title=title)
+            return session.stop_capture()
+
+        transcribed: list[Path] = []
+        generated: list[Path] = []
+        triggered: list[str] = []
+
+        monkeypatch.setattr(rec_mod, "transcribe_bundle", lambda b, c: transcribed.append(Path(b)))
+        monkeypatch.setattr(
+            rec_mod,
+            "generate_minutes",
+            lambda b, c: (generated.append(Path(b)), Path(b) / "minutes.md")[1],
+        )
+        monkeypatch.setattr(
+            cli_mod,
+            "trigger_orca_bot",
+            lambda c: (triggered.append(c.orca.automation_id), 0)[1],
+        )
+
+        # 1) mode=auto 且无 Orca automation_id -> 自动本地生成纪要并回调 generating_minutes
+        cfg_local = AppConfig(
+            paths=PathsConfig(records_root=tmp_path / "local"),
+            capture=CaptureConfig(frame_sample_interval_sec=5.0),
+            minutes=MinutesConfig(mode="auto"),
+            orca=OrcaConfig(automation_id="", auto_trigger=True),
+        )
+        stages_local: list[str] = []
+        pending_local = _make_pending(cfg_local, "本地纪要测试")
+        out_local = process_pending_recording(pending_local, on_stage=stages_local.append)
+        assert out_local == pending_local.bundle.root
+        assert stages_local == ["encoding", "transcribing", "generating_minutes"]
+        assert transcribed == [out_local]
+        assert generated == [out_local]
+        assert triggered == []
+
+        # 2) mode=auto 且已配置 Orca automation_id + auto_trigger=True -> 走 Orca 触发
+        cfg_orca = AppConfig(
+            paths=PathsConfig(records_root=tmp_path / "orca"),
+            capture=CaptureConfig(frame_sample_interval_sec=5.0),
+            minutes=MinutesConfig(mode="auto"),
+            orca=OrcaConfig(automation_id="auto-xyz", auto_trigger=True),
+        )
+        stages_orca: list[str] = []
+        pending_orca = _make_pending(cfg_orca, "Orca联动测试")
+        process_pending_recording(pending_orca, on_stage=stages_orca.append)
+        assert stages_orca == ["encoding", "transcribing", "triggering"]
+        assert triggered == ["auto-xyz"]
+
+        # 3) mode=none -> 仅转写，不生成本地纪要也不触发 Orca
+        cfg_none = AppConfig(
+            paths=PathsConfig(records_root=tmp_path / "none"),
+            capture=CaptureConfig(frame_sample_interval_sec=5.0),
+            minutes=MinutesConfig(mode="none"),
+            orca=OrcaConfig(automation_id="auto-xyz", auto_trigger=True),
+        )
+        stages_none: list[str] = []
+        pending_none = _make_pending(cfg_none, "仅转写测试")
+        process_pending_recording(pending_none, on_stage=stages_none.append)
+        assert stages_none == ["encoding", "transcribing"]
+        assert len(generated) == 1
+        assert len(triggered) == 1
 
 
 @pytest.fixture(scope="module")
@@ -1520,9 +1596,9 @@ class TestTwoPhaseAudioAndBackgroundQueue:
 
             assert processed_order == ["会议一", "会议二"]
             assert app._state == "idle"
-            assert app._text_label.cget("text") == "已推送纪要"
+            assert app._text_label.cget("text") == "已生成纪要"
             assert app._btn_start in app._last_visible_buttons
-            assert app._bg_status_label.cget("text") == "✓ 会议二 已推送纪要助手"
+            assert app._bg_status_label.cget("text") == "✓ 会议二 已生成纪要"
 
             # 5) 3 秒瞬态提示到期后紧凑条恢复“待机”
             fake_clock.advance(3.1)
@@ -1651,8 +1727,8 @@ class TestTwoPhaseAudioAndBackgroundQueue:
             _drain_events(app)
 
             assert completed_order == ["快会议B", "慢会议A"]
-            assert app._text_label.cget("text") == "已推送纪要"
-            assert app._bg_status_label.cget("text") == "✓ 慢会议A 已推送纪要助手"
+            assert app._text_label.cget("text") == "已生成纪要"
+            assert app._bg_status_label.cget("text") == "✓ 慢会议A 已生成纪要"
         finally:
             release_a.set()
             release_b.set()
@@ -1907,9 +1983,158 @@ class TestTwoPhaseAudioAndBackgroundQueue:
                 ev, pl = app._events.get_nowait()
                 app._handle_event(ev, pl)
             assert app._state == "idle"
-            assert app._text_label.cget("text") == "已推送纪要"
+            assert app._text_label.cget("text") == "已生成纪要"
         finally:
             app._shutdown()
+
+    def test_tray_minutes_delivery_stage_and_completion_labels(
+        self, use_shared_tk: tk.Tk, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import meeting_assistant.tray as tray_mod
+
+        monkeypatch.setattr(tray_mod, "apply_exclude_from_capture", lambda _r, e: bool(e))
+        real_session_cls = LiveRecordingSession
+
+        def _session_factory(
+            config: AppConfig,
+            *,
+            audio_mode: Any = None,
+            capture_target: str | None = None,
+            on_live_progress: Any = None,
+        ) -> LiveRecordingSession:
+            return real_session_cls(
+                config,
+                audio_mode=audio_mode,
+                capture_target=capture_target,
+                capturer=_DummyCapturer(),  # type: ignore[arg-type]
+                audio_recorder_factory=_DummyAudioRecorder,  # type: ignore[arg-type]
+                live_transcribe_enabled=False,
+                on_live_progress=on_live_progress,
+            )
+
+        monkeypatch.setattr(tray_mod, "LiveRecordingSession", _session_factory)
+
+        def _drain_events(app: MeetingTrayApp) -> None:
+            while not app._events.empty():
+                ev, pl = app._events.get_nowait()
+                app._handle_event(ev, pl)
+
+        # 1) 本地模式：展示「写纪要中...」/ 并发「(纪要)」及完成文案「✓ ... 已生成纪要」/「已生成纪要」
+        entering_minutes = threading.Event()
+        release_minutes = threading.Event()
+
+        def _local_process(
+            pending: PendingFinalization,
+            *,
+            auto_transcribe: bool = True,
+            auto_trigger: bool = True,
+            on_stage: Any = None,
+        ) -> Path:
+            if on_stage is not None:
+                on_stage("generating_minutes")
+            entering_minutes.set()
+            assert release_minutes.wait(timeout=5.0)
+            return pending.bundle.root
+
+        monkeypatch.setattr(tray_mod, "process_pending_recording", _local_process)
+
+        cfg_local = AppConfig(
+            paths=PathsConfig(records_root=tmp_path / "local"),
+            capture=CaptureConfig(frame_sample_interval_sec=5.0),
+            transcribe=TranscribeConfig(live_transcribe_enabled=False),
+            minutes=MinutesConfig(mode="auto"),
+            orca=OrcaConfig(automation_id=""),
+        )
+        app_local = MeetingTrayApp(cfg_local)
+        try:
+            app_local._build_overlay_ui()
+            app_local._handle_event("toggle_expand", None)
+            assert app_local._text_label is not None
+            assert app_local._bg_status_label is not None
+
+            app_local._start_recording_now("需求评审")
+            app_local._handle_event("stop_recording", None)
+            assert entering_minutes.wait(timeout=3.0)
+            _drain_events(app_local)
+            assert app_local._bg_status_label.cget("text") == "需求评审 写纪要中..."
+
+            # 模拟并发第二场处于写纪要阶段，核验简写 "(纪要)"
+            with app_local._bg_jobs_lock:
+                app_local._bg_active_jobs[99] = tray_mod.BackgroundJob(
+                    job_id=99,
+                    meeting_id="2026-02-01_15-00-00",
+                    label="接口会",
+                    bundle_dir=tmp_path / "local" / "2026-02-01_15-00-00",
+                    stage="generating_minutes",
+                    delivery="local",
+                )
+            app_local._render_overlay()
+            bg_concurrent = app_local._bg_status_label.cget("text")
+            assert "需求评审(纪要)" in bg_concurrent
+            assert "接口会(纪要)" in bg_concurrent
+            with app_local._bg_jobs_lock:
+                app_local._bg_active_jobs.pop(99, None)
+
+            release_minutes.set()
+            assert app_local._wait_bg_jobs(timeout=5.0)
+            _drain_events(app_local)
+            assert app_local._text_label.cget("text") == "已生成纪要"
+            assert app_local._bg_status_label.cget("text") == "✓ 需求评审 已生成纪要"
+        finally:
+            release_minutes.set()
+            app_local._shutdown()
+
+        # 2) Orca 模式：保持「✓ ... 已推送纪要助手」与横幅「已推送纪要」
+        monkeypatch.setattr(
+            tray_mod,
+            "process_pending_recording",
+            lambda pending, **kwargs: pending.bundle.root,
+        )
+        cfg_orca = AppConfig(
+            paths=PathsConfig(records_root=tmp_path / "orca"),
+            capture=CaptureConfig(frame_sample_interval_sec=5.0),
+            transcribe=TranscribeConfig(live_transcribe_enabled=False),
+            minutes=MinutesConfig(mode="auto"),
+            orca=OrcaConfig(automation_id="auto-001", auto_trigger=True),
+        )
+        app_orca = MeetingTrayApp(cfg_orca)
+        try:
+            app_orca._build_overlay_ui()
+            app_orca._handle_event("toggle_expand", None)
+            assert app_orca._text_label is not None
+            assert app_orca._bg_status_label is not None
+
+            app_orca._start_recording_now("周会同步")
+            app_orca._handle_event("stop_recording", None)
+            assert app_orca._wait_bg_jobs(timeout=5.0)
+            _drain_events(app_orca)
+            assert app_orca._text_label.cget("text") == "已推送纪要"
+            assert app_orca._bg_status_label.cget("text") == "✓ 周会同步 已推送纪要助手"
+        finally:
+            app_orca._shutdown()
+
+        # 3) none 模式：展示「✓ ... 转写已完成」与横幅「转写已完成」
+        cfg_none = AppConfig(
+            paths=PathsConfig(records_root=tmp_path / "none"),
+            capture=CaptureConfig(frame_sample_interval_sec=5.0),
+            transcribe=TranscribeConfig(live_transcribe_enabled=False),
+            minutes=MinutesConfig(mode="none"),
+        )
+        app_none = MeetingTrayApp(cfg_none)
+        try:
+            app_none._build_overlay_ui()
+            app_none._handle_event("toggle_expand", None)
+            assert app_none._text_label is not None
+            assert app_none._bg_status_label is not None
+
+            app_none._start_recording_now("纯转写会")
+            app_none._handle_event("stop_recording", None)
+            assert app_none._wait_bg_jobs(timeout=5.0)
+            _drain_events(app_none)
+            assert app_none._text_label.cget("text") == "转写已完成"
+            assert app_none._bg_status_label.cget("text") == "✓ 纯转写会 转写已完成"
+        finally:
+            app_none._shutdown()
 
     def test_quit_confirmation_guard_when_background_jobs_active(
         self, use_shared_tk: tk.Tk, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

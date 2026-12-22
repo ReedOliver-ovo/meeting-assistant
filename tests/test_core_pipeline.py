@@ -36,8 +36,39 @@ from meeting_assistant.bundle import (
     scan_pending_bundles,
 )
 from meeting_assistant.cli import main as cli_main
-from meeting_assistant.config import PROJECT_ROOT, AppConfig, PathsConfig, load_config
+from meeting_assistant.config import (
+    PROJECT_ROOT,
+    AppConfig,
+    LlmConfig,
+    MinutesConfig,
+    OrcaConfig,
+    PathsConfig,
+    TranscribeConfig,
+    get_llm_api_key,
+    load_config,
+    normalize_thinking_level,
+    redact_secret,
+    resolve_minutes_base_url,
+    resolve_minutes_delivery,
+    resolve_minutes_model,
+    resolve_minutes_protocol,
+    resolve_minutes_thinking_level,
+)
 from meeting_assistant.frame_dedup import KeyframeDeduplicator
+from meeting_assistant import config as config_mod
+from meeting_assistant import llm_client as llm_client_mod
+from meeting_assistant import minutes_generator as minutes_mod
+from meeting_assistant.llm_client import (
+    build_gemini_http_options,
+    build_gemini_thinking_config,
+    build_openai_reasoning_effort,
+    call_llm_markdown,
+    call_openai_structured,
+    extract_json_text,
+    resolve_openai_chat_completions_url,
+    strip_markdown_fences,
+)
+from meeting_assistant.minutes_generator import DEFAULT_MINUTES_TEMPLATE, generate_minutes
 from meeting_assistant.timeline_merger import (
     AbsoluteUtterance,
     ChunkResult,
@@ -1142,3 +1173,527 @@ class TestPhase1LiveWindowSemaphoreAndAtomicClaim:
         assert rc_plain == 0
         assert capsys.readouterr().out.strip() == str(b4.root)
         assert b4.read_status() is not None and b4.read_status().stage == "generating_minutes"  # type: ignore[union-attr]
+
+
+class TestVendorAgnosticConfigAndDualProtocolLlm:
+    @staticmethod
+    def _clear_llm_env(monkeypatch: pytest.MonkeyPatch) -> None:
+        for name in (
+            "LLM_API_PROTOCOL",
+            "LLM_BASE_URL",
+            "LLM_API_KEY",
+            "GEMINI_API_KEY",
+            "TRANSCRIBE_MODEL",
+            "TRANSCRIBE_THINKING_LEVEL",
+            "MINUTES_MODEL",
+            "MINUTES_THINKING_LEVEL",
+            "MINUTES_API_PROTOCOL",
+            "MINUTES_BASE_URL",
+            "MINUTES_API_KEY",
+            "MAX_CONCURRENT_MEETINGS",
+        ):
+            monkeypatch.delenv(name, raising=False)
+
+    def test_config_env_priority_legacy_compat_and_validation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._clear_llm_env(monkeypatch)
+        monkeypatch.setattr(config_mod, "PROJECT_ROOT", tmp_path)
+        monkeypatch.chdir(tmp_path)
+
+        # 1) 旧 config.toml 字段 gemini_model 向后兼容
+        legacy_cfg_path = tmp_path / "legacy.toml"
+        legacy_cfg_path.write_text(
+            '[transcribe]\ngemini_model = "gemini-2.5-pro"\nmax_concurrent_meetings = 2\n',
+            encoding="utf-8",
+        )
+        legacy_cfg = load_config(legacy_cfg_path)
+        assert legacy_cfg.transcribe.transcribe_model == "gemini-2.5-pro"
+        assert legacy_cfg.transcribe.gemini_model == "gemini-2.5-pro"
+        assert legacy_cfg.transcribe.max_concurrent_meetings == 2
+        assert legacy_cfg.llm.api_protocol == "gemini"
+        assert legacy_cfg.minutes.mode == "auto"
+
+        # 直接实例化 TranscribeConfig(gemini_model=...) 向后兼容
+        direct_legacy = TranscribeConfig(gemini_model="gemini-3.0-flash")
+        assert direct_legacy.transcribe_model == "gemini-3.0-flash"
+        assert direct_legacy.gemini_model == "gemini-3.0-flash"
+
+        # 2) .env 与系统环境变量覆盖优先级：系统 env > .env > config.toml > default（空串不覆盖）
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text(
+            "\n".join(
+                [
+                    "[llm]",
+                    'api_protocol = "gemini"',
+                    'base_url = "https://toml-gateway.example/v1"',
+                    "[transcribe]",
+                    'transcribe_model = "toml-transcribe-model"',
+                    'transcribe_thinking_level = "low"',
+                    "max_concurrent_meetings = 2",
+                    "[minutes]",
+                    'mode = "local"',
+                    'minutes_model = "toml-minutes-model"',
+                    'minutes_thinking_level = "medium"',
+                    'api_protocol = "gemini"',
+                    'base_url = "https://toml-minutes.example/v1"',
+                ]
+            ),
+            encoding="utf-8",
+        )
+        (tmp_path / ".env").write_text(
+            "\n".join(
+                [
+                    "LLM_API_PROTOCOL=openai",
+                    "LLM_BASE_URL=https://dotenv-gateway.example/v1",
+                    "LLM_API_KEY=dotenv-llm-secret",
+                    "TRANSCRIBE_MODEL=dotenv-transcribe",
+                    "TRANSCRIBE_THINKING_LEVEL=HIGH",
+                    "MINUTES_MODEL=",
+                    "MINUTES_THINKING_LEVEL=2048",
+                    "MINUTES_API_PROTOCOL=openai",
+                    "MINUTES_BASE_URL=https://dotenv-minutes.example/v1",
+                    "MINUTES_API_KEY=dotenv-minutes-secret",
+                    "MAX_CONCURRENT_MEETINGS=5",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        # 系统环境变量高于 .env
+        monkeypatch.setenv("TRANSCRIBE_MODEL", "sysenv-transcribe")
+        monkeypatch.setenv("LLM_BASE_URL", "   ")  # 纯空白不覆盖
+
+        loaded = load_config(cfg_file)
+        assert loaded.llm.api_protocol == "openai"
+        # LLM_BASE_URL 系统 env 为空白，dotenv 不覆盖已存在环境变量，因此保留 toml 值
+        assert loaded.llm.base_url == "https://toml-gateway.example/v1"
+        assert loaded.transcribe.transcribe_model == "sysenv-transcribe"
+        assert loaded.transcribe.transcribe_thinking_level == "high"
+        # MINUTES_MODEL 在 .env 为空串，不覆盖 toml
+        assert loaded.minutes.minutes_model == "toml-minutes-model"
+        assert loaded.minutes.minutes_thinking_level == "2048"
+        assert loaded.minutes.api_protocol == "openai"
+        assert loaded.minutes.base_url == "https://dotenv-minutes.example/v1"
+        assert loaded.transcribe.max_concurrent_meetings == 5
+
+        # 密钥优先级与脱敏
+        assert get_llm_api_key(purpose="transcribe") == "dotenv-llm-secret"
+        assert get_llm_api_key(purpose="minutes") == "dotenv-minutes-secret"
+        monkeypatch.setenv("GEMINI_API_KEY", "legacy-gemini-secret")
+        redacted = redact_secret(
+            "err dotenv-llm-secret & dotenv-minutes-secret & legacy-gemini-secret"
+        )
+        assert "dotenv-llm-secret" not in redacted
+        assert "dotenv-minutes-secret" not in redacted
+        assert "legacy-gemini-secret" not in redacted
+        assert redacted.count("[REDACTED]") == 3
+
+        # 仅配旧 GEMINI_API_KEY 时两者都兼容回退
+        self._clear_llm_env(monkeypatch)
+        (tmp_path / ".env").unlink()
+        monkeypatch.setenv("GEMINI_API_KEY", "only-legacy-key")
+        assert get_llm_api_key(purpose="transcribe") == "only-legacy-key"
+        assert get_llm_api_key(purpose="minutes") == "only-legacy-key"
+
+        # 3) 非法思考程度、非法协议、非法并发数均报清晰中文 ValueError
+        for bad_level in ("ultra", "-1", "fast", True):
+            with pytest.raises(ValueError, match="思考程度"):
+                normalize_thinking_level(bad_level)  # type: ignore[arg-type]
+
+        monkeypatch.setenv("LLM_API_PROTOCOL", "anthropic")
+        with pytest.raises(ValueError, match="LLM_API_PROTOCOL"):
+            load_config(cfg_file)
+        monkeypatch.delenv("LLM_API_PROTOCOL")
+
+        monkeypatch.setenv("TRANSCRIBE_THINKING_LEVEL", "super_high")
+        with pytest.raises(ValueError, match="思考程度"):
+            load_config(cfg_file)
+        monkeypatch.delenv("TRANSCRIBE_THINKING_LEVEL")
+
+        for bad_conc in ("0", "-3", "abc"):
+            monkeypatch.setenv("MAX_CONCURRENT_MEETINGS", bad_conc)
+            with pytest.raises(ValueError, match="MAX_CONCURRENT_MEETINGS"):
+                load_config(cfg_file)
+        monkeypatch.delenv("MAX_CONCURRENT_MEETINGS")
+
+    def test_resolve_minutes_delivery_and_cross_vendor_resolution(self) -> None:
+        # auto + 无 automation_id -> local
+        cfg_local = AppConfig(minutes=MinutesConfig(mode="auto"), orca=OrcaConfig(automation_id=""))
+        assert resolve_minutes_delivery(cfg_local) == "local"
+
+        # auto + 有 automation_id 且 auto_trigger=True -> orca
+        cfg_orca = AppConfig(
+            minutes=MinutesConfig(mode="auto"),
+            orca=OrcaConfig(automation_id="auto-001", auto_trigger=True),
+        )
+        assert resolve_minutes_delivery(cfg_orca) == "orca"
+
+        # auto + 有 automation_id 但 auto_trigger=False -> local
+        cfg_orca_off = AppConfig(
+            minutes=MinutesConfig(mode="auto"),
+            orca=OrcaConfig(automation_id="auto-001", auto_trigger=False),
+        )
+        assert resolve_minutes_delivery(cfg_orca_off) == "local"
+
+        # 显式模式覆盖
+        assert resolve_minutes_delivery(
+            AppConfig(minutes=MinutesConfig(mode="local"), orca=OrcaConfig(automation_id="auto-001"))
+        ) == "local"
+        assert resolve_minutes_delivery(AppConfig(minutes=MinutesConfig(mode="orca"))) == "orca"
+        assert resolve_minutes_delivery(AppConfig(minutes=MinutesConfig(mode="none"))) == "none"
+
+        # 跨厂商混搭：Gemini 多模态转写 + OpenAI/DeepSeek 写纪要
+        hybrid = AppConfig(
+            llm=LlmConfig(api_protocol="gemini", base_url="https://proxy.example/gemini"),
+            transcribe=TranscribeConfig(
+                transcribe_model="gemini-3.8-flash",
+                transcribe_thinking_level="low",
+            ),
+            minutes=MinutesConfig(
+                minutes_model="deepseek-chat",
+                minutes_thinking_level="high",
+                api_protocol="openai",
+                base_url="https://api.deepseek.example/v1",
+            ),
+        )
+        assert resolve_minutes_protocol(hybrid) == "openai"
+        assert resolve_minutes_base_url(hybrid) == "https://api.deepseek.example/v1"
+        assert resolve_minutes_model(hybrid) == "deepseek-chat"
+        assert resolve_minutes_thinking_level(hybrid) == "high"
+
+        # 纪要字段留空时自动复用转写与全局连接配置
+        inherited = AppConfig(
+            llm=LlmConfig(api_protocol="gemini", base_url="https://proxy.example/gemini"),
+            transcribe=TranscribeConfig(
+                transcribe_model="gemini-3.8-flash",
+                transcribe_thinking_level="medium",
+            ),
+        )
+        assert resolve_minutes_protocol(inherited) == "gemini"
+        assert resolve_minutes_base_url(inherited) == "https://proxy.example/gemini"
+        assert resolve_minutes_model(inherited) == "gemini-3.8-flash"
+        assert resolve_minutes_thinking_level(inherited) == "medium"
+
+    def test_gemini_http_options_and_thinking_config_injection(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from google.genai import types
+
+        opt_default = build_gemini_http_options()
+        assert opt_default.timeout == API_HTTP_TIMEOUT_MS
+        assert not getattr(opt_default, "base_url", None)
+
+        opt_custom = build_gemini_http_options(base_url="https://relay.example/gemini/")
+        assert opt_custom.base_url == "https://relay.example/gemini"
+
+        assert build_gemini_thinking_config("") is None
+        assert build_gemini_thinking_config("auto") is None
+        assert build_gemini_thinking_config("off") == types.ThinkingConfig(thinking_budget=0)
+        assert build_gemini_thinking_config("2048") == types.ThinkingConfig(thinking_budget=2048)
+        assert build_gemini_thinking_config("low") == types.ThinkingConfig(
+            thinking_level=types.ThinkingLevel.LOW
+        )
+        assert build_gemini_thinking_config("high") == types.ThinkingConfig(
+            thinking_level=types.ThinkingLevel.HIGH
+        )
+        assert build_gemini_thinking_config("xhigh") == types.ThinkingConfig(
+            thinking_level=types.ThinkingLevel.XHIGH
+        )
+
+        # 验证通过 _call_gemini_structured 正确注入 Client(http_options) 与 GenerateContentConfig(thinking_config)
+        audio_path = tmp_path / "sample.ogg"
+        audio_path.write_bytes(b"OggS-sample")
+        captured: dict[str, Any] = {}
+
+        class InspectClient:
+            def __init__(self, *, api_key: str, http_options: Any = None) -> None:
+                captured["http_options"] = http_options
+                self.models = SimpleNamespace(generate_content=self._generate_content)
+                self.files = SimpleNamespace(delete=lambda **kw: None)
+
+            def _generate_content(self, **kwargs: Any) -> Any:
+                captured["gen_config"] = kwargs["config"]
+                return SimpleNamespace(
+                    parsed=MicTranscription(
+                        utterances=[MicUtterance(rel_start_sec=0.0, rel_end_sec=1.5, text="已注入思考参数")]
+                    )
+                )
+
+            def close(self) -> None:
+                return None
+
+        monkeypatch.setattr(transcriber_mod.genai, "Client", InspectClient)
+        res = _call_gemini_structured(
+            api_key="test-key",
+            model_name="gemini-3.8-flash",
+            prompt_text="请转写",
+            audio_path=audio_path,
+            frame_items=[],
+            schema_cls=MicTranscription,
+            base_url="https://relay.example/gemini/",
+            thinking_level="xhigh",
+        )
+        assert res.utterances[0].text == "已注入思考参数"
+        assert captured["http_options"].base_url == "https://relay.example/gemini"
+        assert captured["gen_config"].thinking_config.thinking_level == types.ThinkingLevel.XHIGH
+
+    def test_openai_protocol_structured_fallback_and_markdown_text_downgrade(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1) URL 归一化与 reasoning_effort 映射
+        assert resolve_openai_chat_completions_url("") == "https://api.openai.com/v1/chat/completions"
+        assert (
+            resolve_openai_chat_completions_url("https://dashscope.aliyuncs.com/compatible-mode/v1/")
+            == "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+        )
+        assert (
+            resolve_openai_chat_completions_url("https://gateway.example/api/v3/chat/completions")
+            == "https://gateway.example/api/v3/chat/completions"
+        )
+        assert build_openai_reasoning_effort("") is None
+        assert build_openai_reasoning_effort("0") is None
+        assert build_openai_reasoning_effort("2048") is None
+        assert build_openai_reasoning_effort("low") == "low"
+        assert build_openai_reasoning_effort("xhigh") == "high"
+
+        assert extract_json_text('```json\n{"utterances": []}\n```') == '{"utterances": []}'
+        assert strip_markdown_fences("```markdown\n# 会议纪要\n内容\n```") == "# 会议纪要\n内容"
+
+        # 2) OpenAI 结构化转写：MP3 base64 + 图片 + reasoning_effort + 400 移除 response_format 降级
+        audio_path = tmp_path / "chunk_000.ogg"
+        audio_path.write_bytes(b"OggS-fake")
+        frame_path = tmp_path / "f_0001.webp"
+        frame_path.write_bytes(b"RIFF-webp-fake")
+
+        monkeypatch.setattr(llm_client_mod, "transcode_audio_to_mp3_bytes", lambda _a, _f: b"ID3-mp3-data")
+
+        sent_payloads: list[dict[str, Any]] = []
+        sent_urls: list[str] = []
+
+        class FakeResponse:
+            def __init__(self, status_code: int, body: dict[str, Any] | None = None, text: str = "") -> None:
+                self.status_code = status_code
+                self._body = body
+                self.text = text or (json.dumps(body, ensure_ascii=False) if body else "")
+                self.reason = "Bad Request" if status_code >= 400 else "OK"
+
+            def json(self) -> Any:
+                return self._body
+
+        class FakeSessionStructured:
+            def post(self, url: str, *, headers: dict[str, str], json: dict[str, Any], timeout: float) -> FakeResponse:
+                sent_urls.append(url)
+                sent_payloads.append(json)
+                assert headers["Authorization"] == "Bearer test-openai-key"
+                if len(sent_payloads) == 1:
+                    return FakeResponse(400, text='{"error": "response_format json_object is not supported"}')
+                return FakeResponse(
+                    200,
+                    body={
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": (
+                                        '```json\n{"utterances": [{"rel_start_sec": 1.0, '
+                                        '"rel_end_sec": 4.0, "speaker": "Speaker 1", '
+                                        '"speaker_name_hint": "", "text": "OpenAI 多模态转写成功"}], '
+                                        '"screen_facts": []}\n```'
+                                    )
+                                }
+                            }
+                        ]
+                    },
+                )
+
+            def close(self) -> None:
+                return None
+
+        monkeypatch.setattr(llm_client_mod.requests, "Session", FakeSessionStructured)
+
+        res = call_openai_structured(
+            api_key="test-openai-key",
+            base_url="https://api.example.com/v1",
+            model_name="gpt-4o-audio-preview",
+            thinking_level="xhigh",
+            prompt_text="请转写此切片",
+            audio_path=audio_path,
+            frame_items=[("[关键帧 #1]", frame_path)],
+            schema_cls=ChunkTranscription,
+        )
+        assert isinstance(res, ChunkTranscription)
+        assert len(res.utterances) == 1
+        assert res.utterances[0].text == "OpenAI 多模态转写成功"
+        assert sent_urls == [
+            "https://api.example.com/v1/chat/completions",
+            "https://api.example.com/v1/chat/completions",
+        ]
+        # 首次带 response_format，二次降级移除；两次均带 reasoning_effort="high" 与 input_audio/image_url
+        assert "response_format" in sent_payloads[0]
+        assert "response_format" not in sent_payloads[1]
+        assert sent_payloads[0]["reasoning_effort"] == "high"
+        msg_content = sent_payloads[0]["messages"][0]["content"]
+        assert any(p.get("type") == "input_audio" and p["input_audio"]["format"] == "mp3" for p in msg_content)
+        assert any(p.get("type") == "image_url" and p["image_url"]["url"].startswith("data:image/webp;base64,") for p in msg_content)
+
+        # 3) OpenAI 写纪要：带图 400 自动降级为纯文本重试成功（如 DeepSeek 纯文本模型）
+        md_payloads: list[dict[str, Any]] = []
+
+        class FakeSessionMarkdown:
+            def post(self, url: str, *, headers: dict[str, str], json: dict[str, Any], timeout: float) -> FakeResponse:
+                md_payloads.append(json)
+                if len(md_payloads) == 1:
+                    return FakeResponse(400, text='{"error": "image_url is not supported by deepseek-chat"}')
+                return FakeResponse(
+                    200,
+                    body={
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": "```markdown\n# 会议纪要\n\n## 一、会议主题\n- 纯文本降级成功\n```"
+                                }
+                            }
+                        ]
+                    },
+                )
+
+            def close(self) -> None:
+                return None
+
+        monkeypatch.setattr(llm_client_mod.requests, "Session", FakeSessionMarkdown)
+        md_out = call_llm_markdown(
+            protocol="openai",
+            api_key="test-ds-key",
+            base_url="https://api.deepseek.example/v1",
+            model_name="deepseek-chat",
+            thinking_level="medium",
+            system_prompt="你是纪要专家",
+            user_prompt="时间轴正文",
+            frame_items=[("[关键帧 #1]", frame_path)],
+        )
+        assert md_out == "# 会议纪要\n\n## 一、会议主题\n- 纯文本降级成功"
+        assert len(md_payloads) == 2
+        assert isinstance(md_payloads[0]["messages"][1]["content"], list)
+        assert md_payloads[1]["messages"][1]["content"] == "时间轴正文"
+
+    def test_local_minutes_generator_lifecycle_cache_force_and_cli(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        self._clear_llm_env(monkeypatch)
+        monkeypatch.setattr(config_mod, "PROJECT_ROOT", tmp_path)
+
+        records_root = tmp_path / "records"
+        bundle = MeetingBundle(records_root / "2026-02-01_14-00-00_架构讨论")
+        bundle.ensure_dirs()
+
+        # 构造 12 张帧，其中 2 张为 MARK 帧，测试 max_keyframes=4 时必须保留全部 MARK 帧
+        frames: list[FrameEntry] = []
+        for idx in range(12):
+            is_mark = idx in (3, 9)
+            fname = f"f_{idx + 1:04d}_{idx:02d}m00s{'_MARK' if is_mark else ''}.webp"
+            (bundle.frames_dir / fname).write_bytes(b"RIFF-webp")
+            frames.append(FrameEntry(offset_sec=float(idx * 60), file=fname, is_mark=is_mark))
+
+        bundle.write_meta(
+            MeetingMeta(
+                meeting_id="2026-02-01_14-00-00_架构讨论",
+                title="架构讨论",
+                duration_sec=720.0,
+                frames=frames,
+            )
+        )
+        bundle.write_status("ready_for_minutes", stats={"utterance_count": 25})
+
+        cfg = AppConfig(
+            paths=PathsConfig(records_root=records_root),
+            llm=LlmConfig(api_protocol="gemini", base_url=""),
+            transcribe=TranscribeConfig(transcribe_model="gemini-3.8-flash"),
+            minutes=MinutesConfig(
+                mode="local",
+                minutes_model="deepseek-chat",
+                minutes_thinking_level="high",
+                api_protocol="openai",
+                base_url="https://api.deepseek.example/v1",
+                include_keyframes=True,
+                max_keyframes=4,
+            ),
+        )
+
+        # 缺少 timeline.md 时报错
+        with pytest.raises(FileNotFoundError, match="timeline.md"):
+            generate_minutes(bundle.root, cfg)
+
+        bundle.write_timeline("# 会议时间轴\n\n- [00:10-00:25] Speaker 1：确认采用双协议客户端方案。\n")
+
+        monkeypatch.setenv("LLM_API_KEY", "transcribe-key")
+        monkeypatch.setenv("MINUTES_API_KEY", "minutes-secret-key")
+
+        observed_calls: list[dict[str, Any]] = []
+        stage_during_call: list[str] = []
+
+        def _fake_call_markdown(**kwargs: Any) -> str:
+            st = bundle.read_status()
+            stage_during_call.append(st.stage if st else "")
+            observed_calls.append(kwargs)
+            return "# 会议纪要\n\n## 一、会议主题\n- 架构讨论\n\n## 二、关键结论\n- 采用双协议客户端\n"
+
+        monkeypatch.setattr(minutes_mod, "call_llm_markdown", _fake_call_markdown)
+
+        # 1) 首次生成：ready_for_minutes -> generating_minutes -> done，优先保留 MARK 帧，跨厂商参数正确
+        out_path = generate_minutes(bundle.root, cfg)
+        assert out_path == bundle.root / "minutes.md"
+        assert out_path.is_file()
+        assert stage_during_call == ["generating_minutes"]
+        assert len(observed_calls) == 1
+
+        call_kw = observed_calls[0]
+        assert call_kw["protocol"] == "openai"
+        assert call_kw["base_url"] == "https://api.deepseek.example/v1"
+        assert call_kw["model_name"] == "deepseek-chat"
+        assert call_kw["thinking_level"] == "high"
+        assert call_kw["api_key"] == "minutes-secret-key"
+        assert DEFAULT_MINUTES_TEMPLATE.splitlines()[2] in call_kw["user_prompt"]
+
+        selected_names = [Path(p).name for _, p in call_kw["frame_items"]]
+        assert len(selected_names) == 4
+        assert "f_0004_03m00s_MARK.webp" in selected_names
+        assert "f_0010_09m00s_MARK.webp" in selected_names
+
+        done_status = bundle.read_status()
+        assert done_status is not None
+        assert done_status.stage == "done"
+        assert done_status.stats["utterance_count"] == 25
+        assert done_status.stats["minutes_file"] == "minutes.md"
+        assert done_status.stats["minutes_model"] == "deepseek-chat"
+        assert done_status.stats["minutes_protocol"] == "openai"
+        assert done_status.stats["minutes_source"] == "local_llm"
+        assert done_status.stats["minutes_bytes"] > 0
+
+        # 2) 再次调用（force=False）直接复用缓存，零 API 调用
+        out_cached = generate_minutes(bundle.root, cfg, force=False)
+        assert out_cached == out_path
+        assert len(observed_calls) == 1
+
+        # 3) CLI `minutes --force` 触发强制重新生成
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text(
+            f"[paths]\nrecords_root = '{records_root}'\n\n[minutes]\nmode = 'local'\nminutes_model = 'deepseek-chat'\napi_protocol = 'openai'\n",
+            encoding="utf-8",
+        )
+        rc = cli_main(["minutes", str(bundle.root), "--force", "--config", str(cfg_file)])
+        assert rc == 0
+        assert str(out_path) in capsys.readouterr().out
+        assert len(observed_calls) == 2
+
+        # 4) 生成异常时状态置为 failed 且脱敏密钥
+        def _boom(**kwargs: Any) -> str:
+            raise RuntimeError("boom with minutes-secret-key")
+
+        monkeypatch.setattr(minutes_mod, "call_llm_markdown", _boom)
+        with pytest.raises(RuntimeError, match="boom"):
+            generate_minutes(bundle.root, cfg, force=True)
+        failed_st = bundle.read_status()
+        assert failed_st is not None
+        assert failed_st.stage == "failed"
+        assert failed_st.error is not None
+        assert "minutes-secret-key" not in failed_st.error
+        assert "[REDACTED]" in failed_st.error

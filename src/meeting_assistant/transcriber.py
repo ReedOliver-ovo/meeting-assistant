@@ -1,13 +1,11 @@
-"""Gemini 多模态切片转写管线（含断点续传、并发调度与双轨麦克风 VAD 切片）。"""
+"""多模态切片转写管线（含断点续传、并发调度、双协议 LLM 适配与双轨麦克风 VAD 切片）。"""
 
 from __future__ import annotations
 
 import json
 import os
-import random
 import re
 import subprocess
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -16,11 +14,21 @@ from typing import Any
 
 import numpy as np
 from google import genai
-from google.genai import errors as genai_errors
-from google.genai import types
 
 from meeting_assistant.bundle import FrameEntry, MeetingBundle, MeetingMeta, _atomic_write_text
-from meeting_assistant.config import AppConfig, get_gemini_api_key, redact_secret
+from meeting_assistant.config import AppConfig, LlmProtocol, get_gemini_api_key, redact_secret
+from meeting_assistant.llm_client import (
+    API_HTTP_TIMEOUT_MS,
+    DEFAULT_GLOBAL_MAX_API_CONCURRENCY,
+    INLINE_PAYLOAD_LIMIT_BYTES,
+    MAX_API_RETRIES,
+    NON_RETRYABLE_HTTP_CODES,
+    _is_non_retryable_error,
+    _resolve_api_semaphore,
+    call_gemini_structured,
+    call_openai_structured,
+    get_global_api_semaphore,
+)
 from meeting_assistant.timeline_merger import (
     AbsoluteUtterance,
     ChunkResult,
@@ -34,50 +42,19 @@ from meeting_assistant.timeline_merger import (
 )
 from meeting_assistant.video_importer import probe_media_duration
 
-INLINE_PAYLOAD_LIMIT_BYTES = 18 * 1024 * 1024
 MAX_FRAMES_PER_CHUNK = 12
 MIN_TAIL_CHUNK_SEC = 30.0
-MAX_API_RETRIES = 5
-API_HTTP_TIMEOUT_MS = 300_000
-NON_RETRYABLE_HTTP_CODES = frozenset({400, 401, 403, 404})
 MIC_BATCH_MAX_WINDOW_SEC = 480.0
 MIC_BATCH_MAX_INTERNAL_GAP_SEC = 90.0
-DEFAULT_GLOBAL_MAX_API_CONCURRENCY = 6
 
 _SILENCE_START_RE = re.compile(r"silence_start:\s*([0-9]+(?:\.[0-9]+)?)")
 _SILENCE_END_RE = re.compile(r"silence_end:\s*([0-9]+(?:\.[0-9]+)?)")
-
-_GLOBAL_API_SEM_LOCK = threading.Lock()
-_GLOBAL_API_SEM: threading.BoundedSemaphore | None = None
-_GLOBAL_API_SEM_LIMIT: int = 0
 
 
 def _subprocess_no_window_flags() -> int:
     if os.name == "nt":
         return int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
     return 0
-
-
-def get_global_api_semaphore(
-    limit: int = DEFAULT_GLOBAL_MAX_API_CONCURRENCY,
-) -> threading.BoundedSemaphore:
-    """获取进程级全局 Gemini API 并发信号量（首次创建或上限变化时受锁保护重建）。"""
-    global _GLOBAL_API_SEM, _GLOBAL_API_SEM_LIMIT
-    normalized = max(1, int(limit))
-    with _GLOBAL_API_SEM_LOCK:
-        if _GLOBAL_API_SEM is None or _GLOBAL_API_SEM_LIMIT != normalized:
-            _GLOBAL_API_SEM = threading.BoundedSemaphore(normalized)
-            _GLOBAL_API_SEM_LIMIT = normalized
-        return _GLOBAL_API_SEM
-
-
-def _resolve_api_semaphore(limit: int | None = None) -> threading.BoundedSemaphore:
-    if limit is not None:
-        return get_global_api_semaphore(limit)
-    with _GLOBAL_API_SEM_LOCK:
-        if _GLOBAL_API_SEM is not None:
-            return _GLOBAL_API_SEM
-    return get_global_api_semaphore(DEFAULT_GLOBAL_MAX_API_CONCURRENCY)
 
 
 @dataclass(frozen=True)
@@ -377,15 +354,6 @@ def _build_chunk_prompt(
     )
 
 
-def _is_non_retryable_error(exc: Exception) -> bool:
-    """判断是否为明显的不可重试客户端错误（如 400/401/403/404）；429 等限流仍需重试。"""
-    if isinstance(exc, genai_errors.ClientError):
-        code = getattr(exc, "code", None)
-        if code in NON_RETRYABLE_HTTP_CODES:
-            return True
-    return False
-
-
 def _call_gemini_structured(
     *,
     api_key: str,
@@ -395,107 +363,39 @@ def _call_gemini_structured(
     frame_items: list[tuple[str, Path]],
     schema_cls: type[ChunkTranscription] | type[MicTranscription],
     global_api_concurrency: int | None = None,
+    protocol: LlmProtocol = "gemini",
+    base_url: str = "",
+    thinking_level: str = "",
+    ffmpeg_path: Path | None = None,
 ) -> Any:
-    """调用 Gemini 多模态结构化接口：<=18MB 使用 inline bytes，超限自动回退 Files API 并删除云端文件。"""
-    audio_bytes = audio_path.read_bytes()
-    frame_bytes_list: list[tuple[str, Path, bytes]] = []
-    total_bytes = len(audio_bytes)
-    for caption, fpath in frame_items:
-        fbytes = fpath.read_bytes()
-        total_bytes += len(fbytes)
-        frame_bytes_list.append((caption, fpath, fbytes))
-
-    use_files_api = total_bytes > INLINE_PAYLOAD_LIMIT_BYTES
-    gen_config = types.GenerateContentConfig(
-        response_mime_type="application/json",
-        response_schema=schema_cls,
-        temperature=0.1,
+    """统一多模态结构化调用入口（默认走 Gemini 协议并保持单测 monkeypatch 兼容，支持 OpenAI 兼容协议）。"""
+    if protocol == "openai":
+        return call_openai_structured(
+            api_key=api_key,
+            base_url=base_url,
+            model_name=model_name,
+            thinking_level=thinking_level,
+            prompt_text=prompt_text,
+            audio_path=audio_path,
+            frame_items=frame_items,
+            schema_cls=schema_cls,
+            ffmpeg_path=ffmpeg_path,
+            global_api_concurrency=global_api_concurrency,
+            sleep_fn=time.sleep,
+        )
+    return call_gemini_structured(
+        api_key=api_key,
+        base_url=base_url,
+        model_name=model_name,
+        thinking_level=thinking_level,
+        prompt_text=prompt_text,
+        audio_path=audio_path,
+        frame_items=frame_items,
+        schema_cls=schema_cls,
+        global_api_concurrency=global_api_concurrency,
+        genai_module=genai,
+        sleep_fn=time.sleep,
     )
-    http_options = types.HttpOptions(timeout=API_HTTP_TIMEOUT_MS)
-    sem = _resolve_api_semaphore(global_api_concurrency)
-
-    last_exc: Exception | None = None
-    for attempt in range(1, MAX_API_RETRIES + 1):
-        backoff: float | None = None
-        client: Any = None
-        uploaded_files: list[Any] = []
-        try:
-            with sem:
-                # 每次重试重建独立 Client，避免复用代理断连后已损坏的 TLS 连接池
-                client = genai.Client(api_key=api_key, http_options=http_options)
-                contents: list[Any] = [prompt_text]
-                if not use_files_api:
-                    contents.append(types.Part.from_bytes(data=audio_bytes, mime_type="audio/ogg"))
-                    for caption, _, fbytes in frame_bytes_list:
-                        contents.append(caption)
-                        contents.append(types.Part.from_bytes(data=fbytes, mime_type="image/webp"))
-                else:
-                    up_audio = client.files.upload(
-                        file=str(audio_path),
-                        config=types.UploadFileConfig(mime_type="audio/ogg"),
-                    )
-                    uploaded_files.append(up_audio)
-                    contents.append(up_audio)
-                    for caption, fpath, _ in frame_bytes_list:
-                        up_img = client.files.upload(
-                            file=str(fpath),
-                            config=types.UploadFileConfig(mime_type="image/webp"),
-                        )
-                        uploaded_files.append(up_img)
-                        contents.append(caption)
-                        contents.append(up_img)
-
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=contents,
-                    config=gen_config,
-                )
-
-                parsed = getattr(response, "parsed", None)
-                if isinstance(parsed, schema_cls):
-                    return parsed
-                raw_text = (getattr(response, "text", None) or "").strip()
-                if not raw_text:
-                    raise RuntimeError("Gemini 返回了空响应文本")
-                return schema_cls.model_validate_json(raw_text)
-        except Exception as exc:
-            last_exc = exc
-            err_type = type(exc).__name__
-            safe_msg = redact_secret(str(exc), api_key)
-            if _is_non_retryable_error(exc):
-                print(f"[transcribe] Gemini 调用遇到不可重试错误（{err_type}）：{safe_msg}")
-                raise RuntimeError(
-                    f"Gemini 调用遇到不可重试错误（{err_type}）：{safe_msg}"
-                ) from exc
-            if attempt < MAX_API_RETRIES:
-                backoff = min(30.0, (2 ** attempt) + random.uniform(0.2, 1.2))
-                print(
-                    f"[transcribe] Gemini 调用失败（第 {attempt}/{MAX_API_RETRIES} 次，"
-                    f"{err_type}），{backoff:.2f}s 后重试：{safe_msg}"
-                )
-        finally:
-            if client is not None:
-                for uf in uploaded_files:
-                    try:
-                        if getattr(uf, "name", None):
-                            client.files.delete(name=uf.name)
-                    except Exception:
-                        pass
-                close_fn = getattr(client, "close", None)
-                if callable(close_fn):
-                    try:
-                        close_fn()
-                    except Exception:
-                        pass
-
-        if backoff is not None:
-            time.sleep(backoff)
-
-    err_type = type(last_exc).__name__ if last_exc is not None else "UnknownError"
-    raise RuntimeError(
-        f"Gemini 调用在重试 {MAX_API_RETRIES} 次后仍失败（{err_type}）："
-        f"{redact_secret(str(last_exc), api_key)}"
-    ) from last_exc
 
 
 def transcribe_live_remote_window(
@@ -530,17 +430,22 @@ def transcribe_live_remote_window(
     print(
         f"[transcribe] 开始转写切片 #{plan.index} "
         f"({format_mmss(plan.start_sec)}~{format_mmss(plan.end_sec)}，"
-        f"关键帧 {len(frame_items)} 张，模型 {config.transcribe.gemini_model})..."
+        f"关键帧 {len(frame_items)} 张，协议 {config.llm.api_protocol}，"
+        f"模型 {config.transcribe.transcribe_model})..."
     )
 
     transcription: ChunkTranscription = _call_gemini_structured(
         api_key=api_key,
-        model_name=config.transcribe.gemini_model,
+        model_name=config.transcribe.transcribe_model,
         prompt_text=prompt,
         audio_path=chunk_audio_path,
         frame_items=frame_items,
         schema_cls=ChunkTranscription,
         global_api_concurrency=config.transcribe.global_max_api_concurrency,
+        protocol=config.llm.api_protocol,
+        base_url=config.llm.base_url,
+        thinking_level=config.transcribe.transcribe_thinking_level,
+        ffmpeg_path=config.paths.ffmpeg_path,
     )
 
     cache_path = bundle.chunks_dir / f"remote_{plan.index:03d}.json"
@@ -711,12 +616,16 @@ def transcribe_live_mic_window(
     )
     mic_res: MicTranscription = _call_gemini_structured(
         api_key=api_key,
-        model_name=config.transcribe.gemini_model,
+        model_name=config.transcribe.transcribe_model,
         prompt_text=prompt,
         audio_path=compact_audio_path,
         frame_items=[],
         schema_cls=MicTranscription,
         global_api_concurrency=config.transcribe.global_max_api_concurrency,
+        protocol=config.llm.api_protocol,
+        base_url=config.llm.base_url,
+        thinking_level=config.transcribe.transcribe_thinking_level,
+        ffmpeg_path=config.paths.ffmpeg_path,
     )
 
     window_utterances: list[AbsoluteUtterance] = []
@@ -900,12 +809,16 @@ def _transcribe_mic_batch(
     )
     mic_res: MicTranscription = _call_gemini_structured(
         api_key=api_key,
-        model_name=config.transcribe.gemini_model,
+        model_name=config.transcribe.transcribe_model,
         prompt_text=prompt,
         audio_path=batch_audio,
         frame_items=[],
         schema_cls=MicTranscription,
         global_api_concurrency=config.transcribe.global_max_api_concurrency,
+        protocol=config.llm.api_protocol,
+        base_url=config.llm.base_url,
+        thinking_level=config.transcribe.transcribe_thinking_level,
+        ffmpeg_path=config.paths.ffmpeg_path,
     )
 
     batch_utterances: list[AbsoluteUtterance] = []
@@ -1127,7 +1040,8 @@ def transcribe_bundle(
         error=None,
         stats={
             "chunk_count": len(plans),
-            "gemini_model": config.transcribe.gemini_model,
+            "transcribe_model": config.transcribe.transcribe_model,
+            "api_protocol": config.llm.api_protocol,
         },
     )
 
@@ -1187,6 +1101,8 @@ def transcribe_bundle(
                 "mic_utterance_count": len(mic_utterances),
                 "screen_fact_count": len(merged.screen_facts),
                 "identifier_count": len(merged.visible_identifiers),
+                "transcribe_model": config.transcribe.transcribe_model,
+                "api_protocol": config.llm.api_protocol,
                 "timeline_path": str(timeline_path),
             },
         )

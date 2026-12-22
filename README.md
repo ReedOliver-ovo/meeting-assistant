@@ -1,149 +1,239 @@
 # Meeting Assistant
 
-用于 Windows 环境的会议录制与纪要工具。开会时手动录制腾讯会议等会议的双轨音频和窗口变化关键帧，录制过程中每满 8 分钟后台自动调用 `gemini-3.8-flash` 预解析切片，散会后只需补转最后几分钟尾片即可归并 `timeline.md`，再唤醒 Orca 中的 `会议纪要助手` 生成 `minutes.md`；也支持直接导入过往 MP4 录屏补生成纪要。
+Windows 会议录制、多模态转写与纪要生成工具。
 
-## 快速开始（首次配置）
+开会时同步录制双轨音频（远端会议声 + 本地麦克风）与画面变化关键帧；录制期间每满 8 分钟在后台自动预解析切片，散会后只需压码留档并补转最后几分钟尾片，归并时间轴 `timeline.md`，再由本地配置的大模型直接输出结构化 `minutes.md`。无需安装 Orca 即可完成从录音到纪要的全部流程；如需聊天窗主动推送与会后对话式修订，也可选接 Orca Bot。同样支持导入过往 MP4 录屏补生成纪要。
 
-1. **环境要求**：Windows 10/11、Python 3.12+、`ffmpeg` / `ffprobe`（加入系统 `PATH` 或在配置文件中指定路径），以及可选的 Orca（用于自动生成纪要）。
-2. **创建虚拟环境并安装依赖**：
+## 界面预览
 
-   ```powershell
-   python -m venv .venv
-   .venv\Scripts\pip install -e .
-   ```
+### 悬浮操作条核心状态
 
-3. **复制配置文件模板**：
+![悬浮操作条核心状态](docs/images/overlay-states.png)
 
-   ```powershell
-   copy config.example.toml config.toml
-   ```
+### 一键展开迷你面板
 
-   按需修改 `config.toml` 中的 `records_root`、`ffmpeg_path`、`ffprobe_path` 及 `[orca].automation_id`（留空则仅本地转写，不自动触发 Orca）。
+![一键展开迷你面板](docs/images/panel-expanded.png)
 
-4. **复制环境变量模板**：
+### 切屏 1 秒亮蓝边框确认
 
-   ```powershell
-   copy .env.example .env
-   ```
+![切屏确认边框](docs/images/screen-highlight.png)
 
-   在 `.env` 中填入 `GEMINI_API_KEY`。`.env` 与 `config.toml` 均已在 `.gitignore` 中，不会提交到版本库。
+## 核心工作流
 
-## 日常开会（系统托盘）
+```mermaid
+flowchart TD
+    A["本地采集：WASAPI 双轨音频 + 窗口/指定屏关键帧"] --> B["边录边解析：每满 8 分钟后台预转写并缓存至 chunks/"]
+    B --> C["停录即释放硬件：1 秒内关闭音频流，进入有界后台并发池（默认最多 3 场）"]
+    C --> D["后台收尾：压码整场音轨 + 补转尾片 + 归并 timeline.md"]
+    D --> E{"纪要交付模式<br/>（minutes.mode = auto）"}
+    E -- "未配置 Orca（默认开箱）" --> F["本地直出：调用配置的 LLM 结合 timeline.md 与关键帧生成 minutes.md"]
+    E -- "已配置 Orca Automation（可选）" --> G["触发 Orca Bot：经 claim-next --json 跨进程原子认领"]
+    G --> H["视觉精加工落盘 minutes.md → 推送聊天窗 → 会后对话式修订"]
+```
+
+## 快速开始（无需 Orca，填 `.env` 即用）
+
+### 1. 环境准备与安装
+
+- 环境要求：Windows 10/11、Python 3.12+、`ffmpeg` / `ffprobe`（加入系统 `PATH` 或在 `config.toml` 中指定路径）。Orca 为可选增强项，纯本地使用不需要安装。
+- 创建虚拟环境并安装依赖：
+
+```powershell
+python -m venv .venv
+.venv\Scripts\pip install -e .
+```
+
+### 2. 初始化配置文件与环境变量
+
+```powershell
+copy config.example.toml config.toml
+copy .env.example .env
+```
+
+- `config.toml` 与 `.env` 均已在 `.gitignore` 中，不会提交到版本库。
+- 配置生效优先级为：系统环境变量 / `.env` > `config.toml` > 内置默认值。
+- 默认 `[minutes].mode = "auto"` 且 `[orca].automation_id = ""`，只需填好 `.env` 里的 API 密钥即可在本地直接生成 `minutes.md`。
+
+### 3. `.env` 变量说明
+
+| 变量名 | 是否必填 | 默认值 / 回退逻辑 | 说明 |
+| --- | --- | --- | --- |
+| `LLM_API_PROTOCOL` | 选填 | `gemini` | 底层调用协议，支持 `gemini`（原生 SDK）或 `openai`（OpenAI 兼容 `/chat/completions` 接口） |
+| `LLM_BASE_URL` | 选填 | 协议默认地址 | 自定义大模型请求地址、反代或聚合网关端点（留空走协议默认地址） |
+| `LLM_API_KEY` | 必填 | 兼容旧变量 `GEMINI_API_KEY` | 大模型 API 密钥 |
+| `TRANSCRIBE_MODEL` | 选填 | `gemini-3.8-flash` | 音视频多模态转写模型名称 |
+| `TRANSCRIBE_THINKING_LEVEL` | 选填 | 留空（沿用模型默认） | 转写思考程度：支持 `minimal`、`low`、`medium`、`high`、`xhigh`、`off`/`none`、`default`/`auto`，或非负整数 token 预算（如 `0`、`2048`）；OpenAI 协议下自动映射为 `reasoning_effort` |
+| `MINUTES_MODEL` | 选填 | 复用 `TRANSCRIBE_MODEL` | 本地生成 `minutes.md` 的模型名称 |
+| `MINUTES_THINKING_LEVEL` | 选填 | 复用 `TRANSCRIBE_THINKING_LEVEL` | 写纪要时的思考程度（取值规则同 `TRANSCRIBE_THINKING_LEVEL`） |
+| `MINUTES_API_PROTOCOL` | 选填 | 复用 `LLM_API_PROTOCOL` | 单独覆写写纪要所用协议（`gemini` 或 `openai`），用于跨厂商混搭 |
+| `MINUTES_BASE_URL` | 选填 | 复用 `LLM_BASE_URL` | 单独覆写写纪要所用网关地址 |
+| `MINUTES_API_KEY` | 选填 | 复用 `LLM_API_KEY` | 单独覆写写纪要所用 API 密钥 |
+| `MAX_CONCURRENT_MEETINGS` | 选填 | `3` | 后台并发池允许同时收尾处理的会议数（正整数；设为 `1` 则逐场串行） |
+
+### 4. `.env` 配置示例
+
+**示例一：纯 Gemini 官方接口或反代网关（转写与写纪要共用）**
+
+```dotenv
+LLM_API_PROTOCOL=gemini
+# 使用官方直连时留空；使用反代网关时填网关根地址
+LLM_BASE_URL=
+LLM_API_KEY=your-gemini-api-key
+
+TRANSCRIBE_MODEL=gemini-3.8-flash
+TRANSCRIBE_THINKING_LEVEL=low
+# 留空则写纪要自动复用上方模型；也可单独指定更强的模型
+MINUTES_MODEL=
+MINUTES_THINKING_LEVEL=medium
+```
+
+**示例二：Gemini 多模态转写 + OpenAI 兼容模型写纪要（跨厂商混搭）**
+
+```dotenv
+# 1) 音画多模态转写使用 Gemini 协议
+LLM_API_PROTOCOL=gemini
+LLM_BASE_URL=
+LLM_API_KEY=your-gemini-api-key
+TRANSCRIBE_MODEL=gemini-3.8-flash
+TRANSCRIBE_THINKING_LEVEL=
+
+# 2) 本地写纪要单独切换为 OpenAI 兼容接口（如 DeepSeek、GPT 或通义千问等）
+MINUTES_API_PROTOCOL=openai
+MINUTES_BASE_URL=https://api.openai.com/v1
+MINUTES_API_KEY=your-openai-compatible-api-key
+MINUTES_MODEL=gpt-4o
+MINUTES_THINKING_LEVEL=medium
+
+MAX_CONCURRENT_MEETINGS=3
+```
+
+## 日常开会（系统托盘与悬浮操作条）
 
 ### 启动方式
 
-- 双击项目根目录下的 `start-tray.vbs` 无黑框后台启动，可右键发送到桌面快捷方式。启动后屏幕右上角会常驻悬浮操作条，右下角系统托盘也会保留状态图标（Win11 可能折叠在 `^` 箭头内）。
-- 点击操作条上的 `[—]` 可收起到托盘；左键单击托盘图标，或再次双击 `start-tray.vbs`，都能直接唤出已有实例的操作条，不会多开进程。
-- 排查问题时可用 `start-tray.bat` 带控制台启动，直接查看运行日志。
+- 双击根目录下的 `start-tray.vbs` 无黑框后台启动（可右键发送到桌面快捷方式）。启动后屏幕右上角会显示常驻悬浮操作条，右下角系统托盘也会保留状态图标（Win11 可能折叠在 `^` 箭头内）。
+- 点击操作条上的 `[—]` 可收起到托盘；左键单击托盘图标，或再次双击 `start-tray.vbs`，都会唤出已有实例的操作条，不会多开进程。
+- 排查问题时可用 `start-tray.bat` 带控制台启动，直接查看日志输出。
 
-### 悬浮操作条与迷你面板
+### 悬浮操作条与状态反馈
 
-- **待机态**：显示 `● 待机`，右侧提供 `[▶ 开始]`、`[▾]`（展开/收起面板）和 `[—]`（隐藏到托盘）。后台有待处理任务时，紧凑条附带角标（单场为 `待机 · 后台1`，两场及以上为 `待机 · 并发N`），右侧 `[▶ 开始]` 仍可随时点击开录下一场；全部后台任务完成后短时提示 `✓ 已推送纪要`（3 秒）或 `✕ 后台转写失败`（5 秒），不遮挡开始按钮，若此前已主动隐藏到托盘则保持隐藏。
-- **录制与暂停态**：显示红点秒表 `REC MM:SS`（暂停时为琥珀黄 `❚❚ MM:SS`）。刚开录未满首片且无其他后台任务时保持简洁；进入实时预解析后按需附带 `· 解析中` 或 `· 已解N片`，同时还有其他后台整理任务时精简为 `· 已解N · 并发M`（或 `· 后台1`）。右侧提供 `[⭐ 打标]`（打标后显示累计次数）、`[❚❚ 暂停]` / `[▶ 继续]`、`[■ 结束]` 和 `[▾]`。点击 `[■ 结束]` 会原地切换为橙红高亮的 `确认结束?` 保持 3 秒，3 秒内再次点击才真正停录；超时或期间点击打标、暂停会自动复原，防止误触。
-- **边会议边解析**：开启 `live_transcribe_enabled = true`（默认开启）后，录制每满 8 分钟（带 5 秒重叠，并延迟 3 秒等待音频刷盘和关键帧落盘）就会在后台自动提取该窗口音频与对应关键帧并转写，结果写入数据包 `chunks/` 缓存。停录时 1 秒内关闭音频流、释放麦克风与耳机硬件，尚未返回的实时请求会转交后台收尾线程等待落盘，不会阻塞前台，也不丢失已有进度；散会后只需压码整场留档音频并补转最后几分钟尾片。若未配置 `GEMINI_API_KEY` 或个别实时窗口失败，会自动跳过且不中断前台录音，停录收尾时统一补全。
-- **多会议并发与防撞单**：后台采用有界并发池（`max_concurrent_meetings = 3`），支持最多 3 场会议同时执行压码、补转尾片、归并 `timeline.md` 和触发 `会议纪要助手`，短会不会被前一场长会阻塞；同时所有会议共享进程级全局 API 并发上限（`global_max_api_concurrency = 6`），避免密集请求触发限流。多场会议同时收尾触发 Orca 时，Orca 侧通过 `claim-next` 原子认领最早一个 `ready_for_minutes` 数据包，单聊天窗按顺序逐场生成纪要，避免并发撞单。
-- **一键展开迷你面板**：点击 `[▾]` 在操作条下方展开五行控件：
-  1. **会议主题**：留空按时间戳命名；点击 `[▶ 开始]` 或按 `Alt+Shift+R` 时直接读取此处内容并立即开录，开录后锁定展示，停录回到待机后自动清空。
-  2. **截屏目标**：平铺列出 `自动`、检测到的各块物理显示器（如 `屏1·左(AOC)`、`屏2·右主(HKC)`）以及右侧 `[↻]` 刷新按钮。选 `自动` 时优先后台捕获腾讯会议窗口，窗口收起或黑屏时自动回退到系统主屏；选中某块物理屏幕时跳过窗口探测，固定截取该屏。待机、录制和暂停态都可以随时切换，录制中途切屏立即生效，不中断录音。每次切换会在目标屏幕四周闪现 1 秒亮蓝边框与顶部提示标签用于确认，闪框本身同样开启截屏隐身，不会进入关键帧。
-  3. **收音模式与计数**：待机态（包含后台转写进行中）可点击 `🎧 双轨耳机` / `🔊 仅远端` 切换供下一场使用，与托盘菜单同步，仅在录制或暂停时禁用；右侧实时显示当前场次的抽帧与打标数量（`帧: X  标: Y`）。
-  4. **后台状态**：单行同时展示当前场次的实时预解析进度与后台并发池摘要（如 `实时已解2片 | 并发(2)：10-00(转写), 11-30(压码)`）；仅单场后台任务时显示单场阶段，全部完成后显示最近一场的结果（`✓ ... 已推送纪要助手` / `✕ ... 转写失败`），均无任务时显示 `空闲`。
-  5. **快捷入口**：`[📂 会议记录]` 打开记录目录，`[✕ 退出]` 安全退出托盘助手。若后台仍有未完成的压码或转写任务，点击退出会弹出二次确认框防止误中断；确认退出后，已落盘的原始录音、关键帧和已完成切片缓存仍保留在本地，可用 `transcribe` 命令续跑。
-- **状态记忆与截屏隐身**：按住操作条状态区或空白处可拖动位置，松手后自动记录到项目根目录的 `.ui_state.json`（已加入 `.gitignore`），上次选中的截屏目标也会按显示器硬件 ID 一并保存。下次启动自动恢复位置与选屏；显示器变化导致浮条越界时回退主屏右上角，已保存的目标显示器断开时自动回退到 `自动`/主屏。默认开启 `overlay_exclude_from_capture = true`，在系统截屏、会议共享屏幕和本地自动抽帧中操作条会自动隐身；如需在录屏中保留浮条，可在 `config.toml` 的 `[capture]` 中设为 `false`。
+- **待机态**：显示 `● 待机` 与 `[▶ 开始]` `[▾]` `[—]`。后台有未完成的整理任务时，紧凑条附带角标（单场为 `待机 · 后台1`，两场及以上为 `待机 · 并发N`），右侧 `[▶ 开始]` 随时可点，直接开录下一场。全部后台任务结束后短时提示结果：
+  - 本地直出模式：`✓ 已生成纪要`（3 秒）
+  - Orca 联动模式：`✓ 已推送纪要`（3 秒）
+  - 仅转写模式（`minutes.mode = "none"`）：`✓ 转写已完成`（3 秒）
+  - 后台出错：`✕ 后台转写失败`（5 秒）
+  若此前已把操作条收起到托盘，提示不会强行弹窗打扰。
+- **录制与暂停态**：显示红点秒表 `REC MM:SS`（暂停时为琥珀黄 `❚❚ MM:SS`）。进入实时预解析后按需附带 `· 解析中` 或 `· 已解N片`；同时存在其他后台任务时精简为 `· 已解N · 并发M`（或 `· 后台1`）。右侧提供 `[⭐ 打标]`（打标后显示累计次数）、`[❚❚ 暂停]` / `[▶ 继续]`、`[■ 结束]` 和 `[▾]`。点击 `[■ 结束]` 后按钮原地变为橙红高亮的 `确认结束?` 保持 3 秒，3 秒内再次点击才停录；超时或期间点击打标、暂停会自动复原，防止误触。
+- **边录边解析**：开启 `live_transcribe_enabled = true`（默认开启）后，录制每满 8 分钟（5 秒重叠，延迟 3 秒等待音频刷盘与关键帧落盘）就会在后台自动截取该段音画并转写，缓存写入 `chunks/`。停录时 1 秒内关闭音频流、释放麦克风与耳机硬件，未返回的在途请求转交后台收尾线程等待落盘，不阻塞前台也不丢进度；散会后只需压码整场留档音轨并补转最后几分钟尾片。若未填密钥或单次实时请求失败，会自动跳过且不中断录音，停录收尾时统一补全。
+- **多会议并发与全局限流**：后台使用有界并发池（默认 `max_concurrent_meetings = 3`，支持 `.env` 中 `MAX_CONCURRENT_MEETINGS` 覆写），最多 3 场会议同时执行压码、补转尾片、归并 `timeline.md` 和生成/推送纪要，短会不会被前一场长会堵住。所有并发会议共享进程级 API 并发信号量（`global_max_api_concurrency = 6`），避免密集请求触发限流。
+
+### 一键展开迷你面板
+
+点击 `[▾]` 在操作条下方展开 5 行控件：
+
+1. **主题**：留空按时间戳命名；点击 `[▶ 开始]` 或按 `Alt+Shift+R` 时直接读取此处文本并开录，录制中锁定展示，回到待机后自动清空。
+2. **截屏**：平铺列出 `自动`、检测到的各块物理显示器（如 `屏1·左(AOC)`、`屏2·右主(HKC)`）以及右侧 `[↻]` 刷新按钮。选 `自动` 时优先后台捕获腾讯会议窗口，窗口收起或黑屏时回退到系统主屏；选中物理屏时跳过窗口探测，固定截取该屏。录制中途切屏立即生效且不中断录音，切换时会在目标屏幕四周闪现 1 秒亮蓝边框与顶部确认徽标（闪框同样开启截屏隐身，不会进入关键帧）。
+3. **收音模式与计数**：待机态（含后台收尾期间）可点击 `🎧 双轨耳机` / `🔊 仅远端` 切换供下一场使用，与托盘菜单同步，录制或暂停时禁用；右侧实时显示本场抽帧数与打标数（`帧: X  标: Y`）。
+4. **后台状态**：单行展示本场实时预解析进度与后台并发池摘要（例如 `实时已解2片 | 并发(2)：10-00(转写), 11-30(纪要)`）；单场任务按阶段显示 `排队中...`、`压码中...`、`转写中...`、`写纪要中...`（本地直出）或 `推送中...`（Orca 联动）；全部完成后显示最近一场的结果（`✓ ... 已生成纪要`、`✓ ... 已推送纪要助手` 或 `✕ ... 转写失败`），空闲时显示 `空闲`。
+5. **快捷入口**：`[📂 会议记录]` 打开记录目录，`[✕ 退出]` 安全退出。若后台仍有未完成任务，退出前会弹出二次确认框；即使确认退出，已落盘的原始音轨、关键帧和切片缓存仍保留在本地，可用 `transcribe` 断点续跑。
+
+按住操作条状态区或空白处可拖动位置，松手后将坐标与选屏硬件 ID 写入项目根目录 `.ui_state.json`（已忽略）。下次启动自动恢复；屏幕布局变化导致越界或目标屏断开时自动回退到主屏右上角和 `自动` 模式。默认开启 `overlay_exclude_from_capture = true`，操作条在系统截屏、会议共享屏幕和本地抽帧中自动隐身；如需在录屏里保留浮条，可在 `config.toml` 的 `[capture]` 中设为 `false`。
 
 ### 全局快捷键
 
-保留全部原生 Win32 全局快捷键，即使操作条收起到托盘也能正常触发：
+即使操作条收起到托盘，三组 Win32 全局热键仍可触发：
 
 | 快捷键 | 操作 | 说明 |
 | --- | --- | --- |
-| `Alt+Shift+R` | 开始 / 结束录制 | 待机时直接读取面板主题并立即开录（不弹窗）；录制或暂停时直接结束录制，后台切片转写并触发 Orca 生成纪要 |
-| `Ctrl+Shift+M` | 重点打标截帧 | 立即截取当前会议画面并保存为 `*_MARK.webp`，转写时优先保留 |
-| `Ctrl+Shift+P` | 暂停 / 继续录制 | 暂停计时、音轨写入和抽帧，中途离席时避免录进静音段 |
+| `Alt+Shift+R` | 开始 / 结束录制 | 待机时直接读取面板主题并开录；录制或暂停时停录并进入后台转写与纪要流程 |
+| `Ctrl+Shift+M` | 重点打标截帧 | 立即抓取当前画面保存为 `*_MARK.webp`，转写与写纪要时优先保留 |
+| `Ctrl+Shift+P` | 暂停 / 继续录制 | 暂停计时、音轨写入与抽帧，离席时避免录进无效静音段 |
 
 ### 收音模式与托盘菜单
 
-左键单击托盘图标（或选择右键菜单首项“显示 / 隐藏操作条”）可切换悬浮操作条显隐。
+左键单击托盘图标（或右键首项“显示 / 隐藏操作条”）可切换操作条显隐。托盘右键菜单与展开面板同步：默认勾选“双轨耳机模式”，同时录 WASAPI 默认播放回环与本地麦克风独立音轨；改用电脑外放开会时，开录前切换为“仅远端”模式，避免麦克风收进音箱回声。退出时如果仍在录制，程序会先停录并保存数据包，不丢失已有录音。
 
-托盘右键菜单与展开面板同步显示收音模式，默认勾选“双轨耳机模式”，同时录制 WASAPI 默认播放设备回环和本地麦克风独立音轨。临时改用电脑外放开会时，在开始录制前切换为仅录远端音轨，避免麦克风收进音箱回声。
+## 可选增强：接入 Orca Bot 自动推送与对话修订
 
-右键菜单还提供“开始/结束录制”、“重点打标截帧”、“暂停/继续录制”、“打开会议记录目录”和“退出托盘助手”。退出时如果仍在录制，程序会先停录并保存本地数据包，不丢失已有录音；如果后台队列仍有待封装或转写的场次，程序会先弹出二次确认框，避免意外中断整理进度。
+如果只需“散会后在本地自动产出 `minutes.md`”，可以跳过本节，直接查看 `.\records\<会议目录>\minutes.md`。
 
-## 查看与修订纪要
+如果本机装有 Orca，并希望获得**长上下文视觉精加工、聊天窗主动推送以及会后自然语言对话修订 `minutes.md`**（例如回复“把 Speaker 2 改成李明”“补充一条 P1 待办”并同步落盘），可直接套用仓库自带的可选模板套件：
 
-停录并完成转写后，若已在 `config.toml` 中配置 `[orca].automation_id`，工具会自动触发对应的 Orca Automation。Orca 也可配置定时 `precheck` 预检兜底，没有待处理数据包时直接跳过，不调模型。
+- 完整 4 步接入说明：[`templates/orca/README.md`](templates/orca/README.md)
+- 标准五节纪要模板（本地直出与 Orca 通用）：[`templates/orca/minutes-template.default.md`](templates/orca/minutes-template.default.md)
+- 花名册与专有术语表示例：[`templates/orca/glossary.example.md`](templates/orca/glossary.example.md)
+- Orca 专属 Bot 角色设定：[`templates/orca/bot-soul.md`](templates/orca/bot-soul.md)
+- Orca Automation 执行提示词：[`templates/orca/automation-prompt.md`](templates/orca/automation-prompt.md)
 
-生成的纪要保存在：
+无论采用本地直出还是 Orca 联动，均支持在记录目录维护两份共享配置：
 
-```text
-.\records\<会议目录>\minutes.md
-```
+- `.\records\_config\glossary.md`：参会人员姓名、称呼与项目类名/术语，转写与写纪要两步都会读取。
+- `.\records\_config\templates\default.md`：自定义纪要章节骨架；留空或文件不存在时使用内置五节模板。
 
-同目录保留压缩音轨、`frames/` 关键帧和 `timeline.md`，纪要同时推送到 Orca 左侧 `会议纪要助手` 的聊天窗口。看完文末的复核清单后，如果要替换说话人姓名或补充某段技术细节，直接在 `会议纪要助手` 对话里回复指令，让机器人同步改写 `minutes.md`。
+## 补整理过往 MP4 录屏与常用 CLI
 
-## 补整理过往 MP4 录屏
+所有命令均可通过 `.venv\Scripts\meeting-assistant.exe` 或 `.venv\Scripts\python.exe -m meeting_assistant.cli` 调用。
 
-导入过往 MP4 会议录屏并自动转写、触发纪要生成：
+### 无 Orca 一步直出与单独重生成纪要
 
 ```powershell
-.venv\Scripts\meeting-assistant.exe import-video ".\recordings\<文件名>.mp4" --title "会议主题" --transcribe --trigger-bot
+# 导入过往 MP4 录屏，自动转写并在本地直接生成 minutes.md（--title 可省略）
+.venv\Scripts\meeting-assistant.exe import-video ".\recordings\<文件名>.mp4" --title "技术评审" --transcribe --minutes
+
+# 对已有会议目录执行转写并本地生成纪要（加 --force 忽略缓存全量重跑）
+.venv\Scripts\meeting-assistant.exe transcribe ".\records\<会议目录>" --minutes
+
+# 对已完成转写的会议目录单独生成或重生成 minutes.md（加 --force 覆盖已有纪要）
+.venv\Scripts\meeting-assistant.exe minutes ".\records\<会议目录>"
+.venv\Scripts\meeting-assistant.exe minutes ".\records\<会议目录>" --force
 ```
 
-`--title` 可省略，省略时会议目录按时间戳命名。
-
-## 维护花名册、术语表与纪要模板
-
-- `.\records\_config\glossary.md`：增补参会同事姓名、称呼以及项目模块和类名术语，转写与写纪要两步都会读取。
-- `.\records\_config\templates\default.md`：默认纪要章节模板。
-
-## 常用命令行与故障处理
-
-### CLI 速查
-
-以下命令均可通过 `.venv\Scripts\meeting-assistant.exe` 或 `.venv\Scripts\python.exe -m meeting_assistant.cli` 调用：
+### 全部 CLI 命令速查
 
 ```powershell
 # 启动系统托盘
 .venv\Scripts\meeting-assistant.exe tray
 
-# 托盘自检：注册热键、渲染浮窗并检查截屏隐身状态，1 秒后退出，可用于排查热键冲突
+# 托盘自检：注册热键、渲染浮窗并检查截屏隐身，1 秒后退出（排查热键冲突用）
 .venv\Scripts\meeting-assistant.exe tray --self-test
 
 # 控制台实时录制（支持 m 打标 / p 暂停继续 / s 状态 / q 结束）
 .venv\Scripts\meeting-assistant.exe record --title "需求评审"
 
-# 定时录制 10 秒并跳过转写与触发
-.venv\Scripts\meeting-assistant.exe record --duration 10 --no-transcribe --no-trigger
+# 定时录制 10 秒，仅保存原始数据包（跳过转写、本地纪要与 Orca 触发）
+.venv\Scripts\meeting-assistant.exe record --duration 10 --no-transcribe --no-minutes --no-trigger
 
-# 导入过往 MP4 录屏并转写、触发纪要生成
+# 导入 MP4 并触发已配置的 Orca Automation（可选 Orca 模式）
 .venv\Scripts\meeting-assistant.exe import-video ".\recordings\<文件名>.mp4" --title "技术评审" --transcribe --trigger-bot
-
-# 对已有会议目录执行或重跑转写（加 --force 忽略切片缓存全量重跑）
-.venv\Scripts\meeting-assistant.exe transcribe ".\records\<会议目录>"
 
 # 手动触发 Orca 会议纪要助手
 .venv\Scripts\meeting-assistant.exe trigger-bot
 
-# 查看待生成纪要的数据包（加 --json 输出 JSON）
+# 查看所有待生成纪要（ready_for_minutes）的数据包
 .venv\Scripts\meeting-assistant.exe list-pending
 .venv\Scripts\meeting-assistant.exe list-pending --json
 
-# 预检是否存在待处理数据包（有则输出路径并退出 0，无则静默退出 1）
+# 预检是否存在待处理数据包（有则打印路径并退出 0，无则静默退出 1）
 .venv\Scripts\meeting-assistant.exe precheck
 
-# 原子认领最早一个待生成纪要的数据包并置为 generating_minutes（供 Orca 防撞单）
-.venv\Scripts\meeting-assistant.exe claim-next
+# 原子认领最早一个待处理数据包并置为 generating_minutes（供 Orca 防撞单）
 .venv\Scripts\meeting-assistant.exe claim-next --json
 ```
 
+## 常见问题、配置与单测
+
 ### 常见问题
 
-- **网络波动导致转写中断**：直接对会议目录重跑 `transcribe`，已完成的切片会复用 `chunks/` 缓存断点续传（加 `--force` 才全量重跑）；完成后再执行 `trigger-bot`，或在重跑 `transcribe` 时直接加上 `--trigger-bot`。
-- **快捷键与其他软件冲突**：修改 `config.toml` 中的 `hotkey_toggle`、`hotkey_mark` 或 `hotkey_pause`，保存后运行 `.venv\Scripts\meeting-assistant.exe tray --self-test`，检查三组热键是否全部注册成功。
+- **网络波动导致转写中断**：直接对会议目录重跑 `transcribe`，已完成的切片会复用 `chunks/` 缓存断点续传（加 `--force` 才全量重跑）；重跑时可一并附带 `--minutes`（本地直出）或 `--trigger-bot`（可选 Orca）。
+- **如何在本地直出与 Orca 联动之间切换**：在 `config.toml` 的 `[minutes]` 节调整 `mode`：默认 `"auto"`（有 `orca.automation_id` 且 `auto_trigger = true` 走 Orca，否则走本地直出）；也可显式固定为 `"local"`、`"orca"` 或 `"none"`（仅转写不生成纪要）。
+- **快捷键与其他软件冲突**：修改 `config.toml` 中 `[capture]` 的 `hotkey_toggle`、`hotkey_mark` 或 `hotkey_pause`，保存后执行 `.venv\Scripts\meeting-assistant.exe tray --self-test`，确认三组热键均注册成功。
 
-### 配置文件与单测
+### 配置文件与单元测试
 
-- `config.toml`：配置目录路径（`records_root` 等）、ffmpeg/ffprobe 路径、默认截屏目标（`capture_target`）、抽帧参数、浮条截屏隐身开关（`overlay_exclude_from_capture`）、全局快捷键、Gemini 模型、切片与实时预解析参数（`chunk_duration_sec`、`live_transcribe_enabled`、`max_concurrent_meetings`、`global_max_api_concurrency`）和 Orca Automation ID。
-- `.env`：存放 `GEMINI_API_KEY`，不提交到版本库。
+- `config.toml`：管理目录路径（`[paths]`）、录音抽帧与热键（`[capture]`）、默认模型协议与网关（`[llm]`）、转写切片与并发参数（`[transcribe]`）、本地纪要交付与关键帧上限（`[minutes]`）及可选 Orca 配置（`[orca]`）。完整注释见 [`config.example.toml`](config.example.toml)。
+- `.env`：存放 API 密钥与常用模型覆写项，完整说明见 [`.env.example`](.env.example)。
+
+运行单元测试：
 
 ```powershell
 .venv\Scripts\python.exe -m pytest

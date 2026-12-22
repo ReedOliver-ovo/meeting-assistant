@@ -6,12 +6,70 @@ import os
 import shutil
 import tomllib
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+LlmProtocol = Literal["gemini", "openai"]
+MinutesMode = Literal["auto", "local", "orca", "none"]
+VALID_THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high", "xhigh"})
+VALID_LLM_PROTOCOLS = frozenset({"gemini", "openai"})
+
+
+def normalize_thinking_level(value: str | int | None) -> str:
+    """统一校验并归一化思考程度配置。
+
+    支持：
+    - None / 空串 / "default" / "auto" -> ""（沿用模型默认行为）
+    - "off" / "none" -> "0"
+    - minimal | low | medium | high | xhigh（忽略大小写）-> 小写档位名
+    - 非负整数或纯数字字符串（如 0 / "2048"）-> 规范数字字符串
+    """
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        raise ValueError(
+            f"无效的思考程度配置 {value!r}：可选档位为 minimal | low | medium | high | xhigh、"
+            "off | none | default | auto，或非负整数 token 预算（如 0 / 2048）。"
+        )
+    if isinstance(value, int):
+        if value < 0:
+            raise ValueError(
+                f"无效的思考程度配置 {value!r}：token 预算必须为非负整数，"
+                "或使用 minimal | low | medium | high | xhigh 档位。"
+            )
+        return str(value)
+
+    raw = str(value).strip().lower()
+    if not raw or raw in {"default", "auto"}:
+        return ""
+    if raw in {"off", "none"}:
+        return "0"
+    if raw in VALID_THINKING_LEVELS:
+        return raw
+    if raw.isdigit():
+        return str(int(raw))
+
+    raise ValueError(
+        f"无效的思考程度配置 {value!r}：可选档位为 minimal | low | medium | high | xhigh、"
+        "off | none | default | auto，或非负整数 token 预算（如 0 / 2048）。"
+    )
+
+
+def _normalize_protocol(value: Any, *, allow_empty: bool = False, field_name: str = "api_protocol") -> str:
+    raw = str(value or "").strip().lower()
+    if not raw:
+        if allow_empty:
+            return ""
+        return "gemini"
+    if raw not in VALID_LLM_PROTOCOLS:
+        raise ValueError(
+            f"无效的 {field_name} 配置 {value!r}：仅支持 gemini 或 openai。"
+        )
+    return raw
 
 
 def _resolve_executable_path(value: Path | str) -> Path:
@@ -91,8 +149,29 @@ class CaptureConfig(BaseModel):
     overlay_exclude_from_capture: bool = True
 
 
+class LlmConfig(BaseModel):
+    api_protocol: LlmProtocol = "gemini"
+    base_url: str = ""
+
+    @field_validator("api_protocol", mode="before")
+    @classmethod
+    def _validate_api_protocol(cls, value: Any) -> str:
+        return _normalize_protocol(value, allow_empty=False, field_name="llm.api_protocol")
+
+    @field_validator("base_url", mode="before")
+    @classmethod
+    def _validate_base_url(cls, value: Any) -> str:
+        return str(value or "").strip()
+
+
 class TranscribeConfig(BaseModel):
-    gemini_model: str = "gemini-3.8-flash"
+    model_config = ConfigDict(populate_by_name=True)
+
+    transcribe_model: str = Field(
+        default="gemini-3.8-flash",
+        validation_alias=AliasChoices("transcribe_model", "gemini_model"),
+    )
+    transcribe_thinking_level: str = ""
     chunk_duration_sec: int = Field(default=480, gt=0)
     chunk_overlap_sec: int = Field(default=5, ge=0)
     max_concurrency: int = Field(default=3, ge=1)
@@ -103,6 +182,52 @@ class TranscribeConfig(BaseModel):
     mic_vad_min_silence_sec: float = Field(default=1.2, gt=0)
     mic_merge_gap_sec: float = Field(default=1.5, ge=0)
 
+    @field_validator("transcribe_model", mode="before")
+    @classmethod
+    def _validate_transcribe_model(cls, value: Any) -> str:
+        cleaned = str(value or "").strip()
+        return cleaned or "gemini-3.8-flash"
+
+    @field_validator("transcribe_thinking_level", mode="before")
+    @classmethod
+    def _validate_thinking_level(cls, value: Any) -> str:
+        return normalize_thinking_level(value)
+
+    @property
+    def gemini_model(self) -> str:
+        """向后兼容旧属性名，始终映射到 transcribe_model。"""
+        return self.transcribe_model
+
+    @gemini_model.setter
+    def gemini_model(self, value: str) -> None:
+        cleaned = str(value or "").strip()
+        self.transcribe_model = cleaned or "gemini-3.8-flash"
+
+
+class MinutesConfig(BaseModel):
+    mode: MinutesMode = "auto"
+    minutes_model: str = ""
+    minutes_thinking_level: str = ""
+    api_protocol: Literal["", "gemini", "openai"] = ""
+    base_url: str = ""
+    include_keyframes: bool = True
+    max_keyframes: int = Field(default=8, ge=0, le=16)
+
+    @field_validator("minutes_model", "base_url", mode="before")
+    @classmethod
+    def _strip_optional_str(cls, value: Any) -> str:
+        return str(value or "").strip()
+
+    @field_validator("minutes_thinking_level", mode="before")
+    @classmethod
+    def _validate_minutes_thinking_level(cls, value: Any) -> str:
+        return normalize_thinking_level(value)
+
+    @field_validator("api_protocol", mode="before")
+    @classmethod
+    def _validate_minutes_protocol(cls, value: Any) -> str:
+        return _normalize_protocol(value, allow_empty=True, field_name="minutes.api_protocol")
+
 
 class OrcaConfig(BaseModel):
     automation_id: str = ""
@@ -112,9 +237,49 @@ class OrcaConfig(BaseModel):
 class AppConfig(BaseModel):
     paths: PathsConfig = Field(default_factory=PathsConfig)
     capture: CaptureConfig = Field(default_factory=CaptureConfig)
+    llm: LlmConfig = Field(default_factory=LlmConfig)
     transcribe: TranscribeConfig = Field(default_factory=TranscribeConfig)
+    minutes: MinutesConfig = Field(default_factory=MinutesConfig)
     orca: OrcaConfig = Field(default_factory=OrcaConfig)
     config_file: Path | None = Field(default=None, exclude=True)
+
+
+def resolve_minutes_delivery(config: AppConfig) -> Literal["local", "orca", "none"]:
+    """根据 minutes.mode 与 orca 配置解析最终会议纪要交付路径。"""
+    mode = config.minutes.mode
+    if mode == "local":
+        return "local"
+    if mode == "orca":
+        return "orca"
+    if mode == "none":
+        return "none"
+    # mode == "auto"
+    if config.orca.automation_id.strip() and config.orca.auto_trigger:
+        return "orca"
+    return "local"
+
+
+def resolve_minutes_protocol(config: AppConfig) -> LlmProtocol:
+    """解析本地纪要生成所用底层协议（未覆写则复用 llm.api_protocol）。"""
+    return config.minutes.api_protocol or config.llm.api_protocol
+
+
+def resolve_minutes_base_url(config: AppConfig) -> str:
+    """解析本地纪要生成所用请求地址（未覆写则复用 llm.base_url）。"""
+    return config.minutes.base_url.strip() or config.llm.base_url.strip()
+
+
+def resolve_minutes_model(config: AppConfig) -> str:
+    """解析本地纪要生成所用模型名称（未覆写则复用 transcribe.transcribe_model）。"""
+    return config.minutes.minutes_model.strip() or config.transcribe.transcribe_model.strip()
+
+
+def resolve_minutes_thinking_level(config: AppConfig) -> str:
+    """解析本地纪要生成所用思考程度（未覆写则复用 transcribe.transcribe_thinking_level）。"""
+    return (
+        config.minutes.minutes_thinking_level.strip()
+        or config.transcribe.transcribe_thinking_level.strip()
+    )
 
 
 def resolve_config_path(config_path: Path | str | None = None) -> Path:
@@ -155,8 +320,63 @@ def load_env(config_dir: Path | None = None) -> None:
             load_dotenv(resolved, override=False)
 
 
+def _apply_env_overrides(cfg: AppConfig) -> AppConfig:
+    """按 env > toml > default 应用环境变量覆盖（空串不覆盖）。"""
+    llm_protocol = os.environ.get("LLM_API_PROTOCOL", "").strip()
+    if llm_protocol:
+        cfg.llm.api_protocol = _normalize_protocol(
+            llm_protocol, allow_empty=False, field_name="LLM_API_PROTOCOL"
+        )  # type: ignore[assignment]
+
+    llm_base_url = os.environ.get("LLM_BASE_URL", "").strip()
+    if llm_base_url:
+        cfg.llm.base_url = llm_base_url
+
+    transcribe_model = os.environ.get("TRANSCRIBE_MODEL", "").strip()
+    if transcribe_model:
+        cfg.transcribe.transcribe_model = transcribe_model
+
+    transcribe_thinking = os.environ.get("TRANSCRIBE_THINKING_LEVEL", "").strip()
+    if transcribe_thinking:
+        cfg.transcribe.transcribe_thinking_level = normalize_thinking_level(transcribe_thinking)
+
+    minutes_model = os.environ.get("MINUTES_MODEL", "").strip()
+    if minutes_model:
+        cfg.minutes.minutes_model = minutes_model
+
+    minutes_thinking = os.environ.get("MINUTES_THINKING_LEVEL", "").strip()
+    if minutes_thinking:
+        cfg.minutes.minutes_thinking_level = normalize_thinking_level(minutes_thinking)
+
+    minutes_protocol = os.environ.get("MINUTES_API_PROTOCOL", "").strip()
+    if minutes_protocol:
+        cfg.minutes.api_protocol = _normalize_protocol(
+            minutes_protocol, allow_empty=False, field_name="MINUTES_API_PROTOCOL"
+        )  # type: ignore[assignment]
+
+    minutes_base_url = os.environ.get("MINUTES_BASE_URL", "").strip()
+    if minutes_base_url:
+        cfg.minutes.base_url = minutes_base_url
+
+    max_concurrent = os.environ.get("MAX_CONCURRENT_MEETINGS", "").strip()
+    if max_concurrent:
+        try:
+            parsed_int = int(max_concurrent)
+        except ValueError as exc:
+            raise ValueError(
+                f"无效的 MAX_CONCURRENT_MEETINGS 配置 {max_concurrent!r}：必须为大于等于 1 的正整数。"
+            ) from exc
+        if parsed_int < 1:
+            raise ValueError(
+                f"无效的 MAX_CONCURRENT_MEETINGS 配置 {max_concurrent!r}：必须为大于等于 1 的正整数。"
+            )
+        cfg.transcribe.max_concurrent_meetings = parsed_int
+
+    return cfg
+
+
 def load_config(config_path: Path | str | None = None) -> AppConfig:
-    """加载强类型配置与 .env 环境变量。"""
+    """加载强类型配置与 .env 环境变量（优先级：系统环境变量 / .env > config.toml > 默认值）。"""
     resolved_path = resolve_config_path(config_path)
     load_env(resolved_path.parent)
 
@@ -167,26 +387,52 @@ def load_config(config_path: Path | str | None = None) -> AppConfig:
         raw = {}
 
     cfg = AppConfig.model_validate(raw)
+    cfg = _apply_env_overrides(cfg)
     cfg.config_file = resolved_path if resolved_path.is_file() else None
     return cfg
 
 
-def get_gemini_api_key() -> str:
-    """从当前环境变量中读取 GEMINI_API_KEY。"""
+def get_llm_api_key(*, purpose: Literal["transcribe", "minutes"] = "transcribe") -> str:
+    """从当前环境变量中读取大模型 API 密钥（向后兼容旧变量 GEMINI_API_KEY）。"""
     load_env()
-    key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not key:
-        raise RuntimeError(
-            "未检测到 GEMINI_API_KEY 环境变量，请在项目根目录 .env 中配置后重试。"
-        )
-    return key
+    if purpose == "minutes":
+        candidates = ("MINUTES_API_KEY", "LLM_API_KEY", "GEMINI_API_KEY")
+    else:
+        candidates = ("LLM_API_KEY", "GEMINI_API_KEY")
+
+    for env_name in candidates:
+        key = os.environ.get(env_name, "").strip()
+        if key:
+            return key
+
+    raise RuntimeError(
+        "未检测到 LLM_API_KEY（或兼容变量 GEMINI_API_KEY）环境变量，请在项目根目录 .env 中配置后重试。"
+    )
+
+
+def get_gemini_api_key() -> str:
+    """向后兼容旧密钥读取入口，映射到 get_llm_api_key(purpose='transcribe')。"""
+    return get_llm_api_key(purpose="transcribe")
 
 
 def redact_secret(text: str, secret: str | None = None) -> str:
-    """在写入日志或状态错误前脱敏可能包含的密钥。"""
+    """在写入日志或状态错误前脱敏可能包含的全部 API 密钥。"""
     if not text:
         return text
-    token = secret if secret is not None else os.environ.get("GEMINI_API_KEY", "").strip()
-    if token and token in text:
-        return text.replace(token, "[REDACTED]")
-    return text
+
+    tokens: list[str] = []
+    if secret:
+        cleaned = secret.strip()
+        if cleaned:
+            tokens.append(cleaned)
+    for env_name in ("LLM_API_KEY", "MINUTES_API_KEY", "GEMINI_API_KEY"):
+        val = os.environ.get(env_name, "").strip()
+        if val and val not in tokens:
+            tokens.append(val)
+
+    # 按长度降序替换，防止短前缀提前截断较长密钥
+    result = text
+    for token in sorted(tokens, key=len, reverse=True):
+        if token in result:
+            result = result.replace(token, "[REDACTED]")
+    return result

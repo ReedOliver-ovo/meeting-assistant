@@ -12,6 +12,7 @@ from typing import Any
 
 from meeting_assistant.bundle import claim_next_pending_bundle, scan_pending_bundles
 from meeting_assistant.config import AppConfig, load_config
+from meeting_assistant.minutes_generator import generate_minutes
 from meeting_assistant.timeline_merger import format_mmss
 from meeting_assistant.transcriber import transcribe_bundle
 from meeting_assistant.video_importer import import_video
@@ -61,6 +62,9 @@ def _cmd_import_video(args: argparse.Namespace, config: AppConfig) -> int:
     )
     if args.transcribe:
         transcribe_bundle(bundle.root, config, force=bool(args.force))
+    if args.minutes:
+        out_path = generate_minutes(bundle.root, config, force=bool(args.force))
+        print(f"[minutes] 已输出会议纪要：{out_path}")
     if args.trigger_bot:
         return trigger_orca_bot(config)
     return 0
@@ -68,8 +72,17 @@ def _cmd_import_video(args: argparse.Namespace, config: AppConfig) -> int:
 
 def _cmd_transcribe(args: argparse.Namespace, config: AppConfig) -> int:
     transcribe_bundle(args.bundle_dir, config, force=bool(args.force))
+    if args.minutes:
+        out_path = generate_minutes(args.bundle_dir, config, force=bool(args.force))
+        print(f"[minutes] 已输出会议纪要：{out_path}")
     if args.trigger_bot:
         return trigger_orca_bot(config)
+    return 0
+
+
+def _cmd_minutes(args: argparse.Namespace, config: AppConfig) -> int:
+    out_path = generate_minutes(args.bundle_dir, config, force=bool(args.force))
+    print(f"[minutes] 已输出会议纪要：{out_path}")
     return 0
 
 
@@ -216,21 +229,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_imp.add_argument("video_path", type=Path, help="源 MP4 视频路径")
     p_imp.add_argument("--title", default="", help="可选会议标题（附加到目录名后）")
-    p_imp.add_argument("--transcribe", action="store_true", help="导入后立即执行 Gemini 多模态切片转写")
+    p_imp.add_argument("--transcribe", action="store_true", help="导入后立即执行多模态切片转写")
+    p_imp.add_argument("--minutes", action="store_true", help="转写完成后立即在本地生成 minutes.md 会议纪要")
     p_imp.add_argument("--trigger-bot", action="store_true", help="完成后触发 Orca Automation")
-    p_imp.add_argument("--force", action="store_true", help="强制重新抽帧/重跑转写，忽略已有缓存")
+    p_imp.add_argument("--force", action="store_true", help="强制重新抽帧/重跑转写/重生成纪要，忽略已有缓存")
     p_imp.set_defaults(handler=_cmd_import_video)
 
     # transcribe
     p_tr = subparsers.add_parser(
         "transcribe",
         parents=[common],
-        help="对已有会议数据包执行 Gemini 多模态切片转写与时间轴归并",
+        help="对已有会议数据包执行多模态切片转写与时间轴归并",
     )
     p_tr.add_argument("bundle_dir", type=Path, help="会议数据包目录路径")
     p_tr.add_argument("--force", action="store_true", help="忽略已有切片缓存，强制重跑转写")
+    p_tr.add_argument("--minutes", action="store_true", help="转写完成后立即在本地生成 minutes.md 会议纪要")
     p_tr.add_argument("--trigger-bot", action="store_true", help="转写完成后触发 Orca Automation")
     p_tr.set_defaults(handler=_cmd_transcribe)
+
+    # minutes
+    p_min = subparsers.add_parser(
+        "minutes",
+        parents=[common],
+        help="读取会议数据包中的 timeline.md 与关键帧，在本地直接生成 minutes.md 会议纪要",
+    )
+    p_min.add_argument("bundle_dir", type=Path, help="会议数据包目录路径")
+    p_min.add_argument("--force", action="store_true", help="忽略已有 minutes.md，强制重新生成")
+    p_min.set_defaults(handler=_cmd_minutes)
 
     # precheck
     p_pre = subparsers.add_parser(
@@ -298,7 +323,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument(
         "--no-transcribe",
         action="store_true",
-        help="停录后跳过 Gemini 多模态转写，仅保存原始数据包",
+        help="停录后跳过多模态转写，仅保存原始数据包",
+    )
+    p_rec.add_argument(
+        "--no-minutes",
+        action="store_true",
+        help="停录转写后跳过本地会议纪要生成",
     )
     p_rec.add_argument(
         "--no-trigger",

@@ -30,8 +30,14 @@ from meeting_assistant.bundle import (
     now_iso,
     sanitize_title_suffix,
 )
-from meeting_assistant.config import AppConfig, get_gemini_api_key, redact_secret
+from meeting_assistant.config import (
+    AppConfig,
+    get_gemini_api_key,
+    redact_secret,
+    resolve_minutes_delivery,
+)
 from meeting_assistant.frame_dedup import KeyframeDeduplicator
+from meeting_assistant.minutes_generator import generate_minutes
 from meeting_assistant.timeline_merger import format_mmss
 from meeting_assistant.transcriber import (
     ChunkPlan,
@@ -87,9 +93,10 @@ def process_pending_recording(
     *,
     auto_transcribe: bool = True,
     auto_trigger: bool = True,
+    auto_minutes: bool = True,
     on_stage: Callable[[str], None] | None = None,
 ) -> Path:
-    """在后台完成停录后的 Opus 压码、等待在途实时预解析落盘、转写与 Orca 触发。"""
+    """在后台完成停录后的 Opus 压码、等待在途实时预解析落盘、转写与本地纪要生成/Orca 触发。"""
     live_drained = False
     try:
         if on_stage is not None:
@@ -134,22 +141,27 @@ def process_pending_recording(
             _drain_live_futures(pending, wait=True)
             live_drained = True
             transcribe_bundle(bundle_root, pending.config)
+
+            delivery = resolve_minutes_delivery(pending.config)
+            if delivery == "local" and auto_minutes:
+                if on_stage is not None:
+                    on_stage("generating_minutes")
+                generate_minutes(bundle_root, pending.config)
+            elif delivery == "orca" and auto_trigger:
+                if on_stage is not None:
+                    on_stage("triggering")
+                from meeting_assistant.cli import trigger_orca_bot
+
+                rc = trigger_orca_bot(pending.config)
+                if rc != 0:
+                    print(
+                        f"[record] 警告：Orca Automation 触发返回非零退出码（{rc}），"
+                        f"数据包已安全保存在：{bundle_root}",
+                        file=sys.stderr,
+                    )
         else:
             _drain_live_futures(pending, wait=False)
             live_drained = True
-
-        if auto_trigger and pending.config.orca.auto_trigger:
-            if on_stage is not None:
-                on_stage("triggering")
-            from meeting_assistant.cli import trigger_orca_bot
-
-            rc = trigger_orca_bot(pending.config)
-            if rc != 0:
-                print(
-                    f"[record] 警告：Orca Automation 触发返回非零退出码（{rc}），"
-                    f"数据包已安全保存在：{bundle_root}",
-                    file=sys.stderr,
-                )
 
         return bundle_root
     finally:
@@ -742,8 +754,9 @@ class LiveRecordingSession:
         *,
         auto_transcribe: bool = True,
         auto_trigger: bool = True,
+        auto_minutes: bool = True,
     ) -> Path:
-        """停止录制与抽帧、转码压缩音轨、写入最终数据包，并按需执行转写与 Orca 触发。"""
+        """停止录制与抽帧、转码压缩音轨、写入最终数据包，并按需执行转写与纪要生成/Orca 触发。"""
         with self._state_lock:
             if self._state not in ("recording", "paused"):
                 if self._bundle is not None:
@@ -755,6 +768,7 @@ class LiveRecordingSession:
             pending,
             auto_transcribe=auto_transcribe,
             auto_trigger=auto_trigger,
+            auto_minutes=auto_minutes,
         )
 
 
@@ -765,6 +779,7 @@ def run_cli(args: argparse.Namespace, config: AppConfig) -> int:
     audio_mode: AudioCaptureMode | None = getattr(args, "audio_mode", None)
     auto_transcribe = not bool(getattr(args, "no_transcribe", False))
     auto_trigger = not bool(getattr(args, "no_trigger", False))
+    auto_minutes = not bool(getattr(args, "no_minutes", False))
 
     session = LiveRecordingSession(
         config,
@@ -828,6 +843,7 @@ def run_cli(args: argparse.Namespace, config: AppConfig) -> int:
     out_dir = session.stop(
         auto_transcribe=auto_transcribe,
         auto_trigger=auto_trigger,
+        auto_minutes=auto_minutes,
     )
     print(
         f"[record] 录制已完成：{out_dir} "

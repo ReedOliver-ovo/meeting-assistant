@@ -22,7 +22,12 @@ import pystray
 from PIL import Image, ImageDraw
 
 from meeting_assistant.audio_capture import AudioCaptureMode
-from meeting_assistant.config import PROJECT_ROOT, AppConfig, redact_secret
+from meeting_assistant.config import (
+    PROJECT_ROOT,
+    AppConfig,
+    redact_secret,
+    resolve_minutes_delivery,
+)
 from meeting_assistant.recorder import (
     LiveRecordingSession,
     PendingFinalization,
@@ -116,7 +121,15 @@ _SPECIAL_VK_MAP: dict[str, int] = {
 
 TrayState = Literal["idle", "recording", "paused", "self_test"]
 TrayIconState = Literal["idle", "recording", "paused", "transcribing", "done", "error", "self_test"]
-BackgroundStage = Literal["queued", "encoding", "transcribing", "triggering", "done", "failed"]
+BackgroundStage = Literal[
+    "queued",
+    "encoding",
+    "transcribing",
+    "generating_minutes",
+    "triggering",
+    "done",
+    "failed",
+]
 
 
 @dataclass
@@ -129,6 +142,7 @@ class BackgroundJob:
     bundle_dir: Path
     stage: BackgroundStage = "queued"
     error: str = ""
+    delivery: Literal["local", "orca", "none"] = "local"
 
 
 def _build_job_label(meeting_id: str, title: str = "") -> str:
@@ -1528,6 +1542,7 @@ class MeetingTrayApp:
                     bundle_dir=j.bundle_dir,
                     stage=j.stage,
                     error=j.error,
+                    delivery=j.delivery,
                 )
                 for j in sorted(self._bg_active_jobs.values(), key=lambda x: x.job_id)
             ]
@@ -1540,6 +1555,7 @@ class MeetingTrayApp:
                     bundle_dir=last.bundle_dir,
                     stage=last.stage,
                     error=last.error,
+                    delivery=last.delivery,
                 )
                 if last is not None
                 else None
@@ -1781,6 +1797,7 @@ class MeetingTrayApp:
                 "queued": "排队中...",
                 "encoding": "压码中...",
                 "transcribing": "转写中...",
+                "generating_minutes": "写纪要中...",
                 "triggering": "推送中...",
             }
             stage_text = stage_map.get(job.stage, "处理中...")
@@ -1790,6 +1807,7 @@ class MeetingTrayApp:
                 "queued": "排队",
                 "encoding": "压码",
                 "transcribing": "转写",
+                "generating_minutes": "纪要",
                 "triggering": "推送",
             }
             items = [
@@ -1811,7 +1829,11 @@ class MeetingTrayApp:
         if last_finished is not None:
             short_name = _truncate_text(last_finished.label, 14)
             if last_finished.stage == "done":
-                return (f"✓ {short_name} 已推送纪要助手", "#34D399")
+                if last_finished.delivery == "orca":
+                    return (f"✓ {short_name} 已推送纪要助手", "#34D399")
+                if last_finished.delivery == "none":
+                    return (f"✓ {short_name} 转写已完成", "#34D399")
+                return (f"✓ {short_name} 已生成纪要", "#34D399")
             if last_finished.stage == "failed":
                 return (f"✕ {short_name} 转写失败", "#FCA5A5")
 
@@ -1911,7 +1933,7 @@ class MeetingTrayApp:
                 self._text_label.configure(text=idle_bg_text, fg="#BFDBFE")
             elif banner_active and self._banner_kind == "done":
                 self._dot_label.configure(text="✓", fg="#34D399")
-                self._text_label.configure(text=self._banner_text or "已推送纪要", fg="#D1FAE5")
+                self._text_label.configure(text=self._banner_text or "已生成纪要", fg="#D1FAE5")
             elif banner_active and self._banner_kind == "error":
                 self._dot_label.configure(text="✕", fg="#F87171")
                 err_short = (self._banner_text or "后台转写失败")[:36]
@@ -2125,6 +2147,7 @@ class MeetingTrayApp:
             return
 
         label = _build_job_label(pending.meta.meeting_id, pending.meta.title or active_title)
+        delivery = resolve_minutes_delivery(self.config)
         with self._bg_jobs_lock:
             job_id = self._bg_next_job_id
             self._bg_next_job_id += 1
@@ -2134,6 +2157,7 @@ class MeetingTrayApp:
                 label=label,
                 bundle_dir=pending.bundle.root,
                 stage="queued",
+                delivery=delivery,
             )
             self._bg_active_jobs[job_id] = job
             bg_total = len(self._bg_active_jobs)
@@ -2276,11 +2300,22 @@ class MeetingTrayApp:
             self._render_overlay()
         elif event_name == "bg_job_update":
             job_id, stage, detail = payload
-            bg_count, _, _ = self._snapshot_bg_state()
+            bg_count, _, last_finished = self._snapshot_bg_state()
             if stage == "done":
-                print(f"[tray] 后台转写与时间轴归并完成（#{job_id}）：{detail}")
+                print(f"[tray] 后台处理完成（#{job_id}）：{detail}")
                 if bg_count == 0 and self._state == "idle":
-                    self._set_banner("done", "已推送纪要", duration_sec=3.0)
+                    delivery = (
+                        last_finished.delivery
+                        if last_finished is not None
+                        else resolve_minutes_delivery(self.config)
+                    )
+                    if delivery == "orca":
+                        done_banner = "已推送纪要"
+                    elif delivery == "none":
+                        done_banner = "转写已完成"
+                    else:
+                        done_banner = "已生成纪要"
+                    self._set_banner("done", done_banner, duration_sec=3.0)
             elif stage == "failed":
                 print(f"[tray] 后台转写失败（#{job_id}）：{detail}", file=sys.stderr)
                 if bg_count == 0 and self._state == "idle":
