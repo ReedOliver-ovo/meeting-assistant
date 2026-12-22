@@ -147,6 +147,13 @@ def process_pending_recording(
                 if on_stage is not None:
                     on_stage("generating_minutes")
                 generate_minutes(bundle_root, pending.config)
+                try:
+                    cur_status = pending.bundle.read_status()
+                    share_url = (cur_status.stats or {}).get("share_url", "") if cur_status else ""
+                    if isinstance(share_url, str) and share_url.strip():
+                        print(f"[record] 在线纪要分享链接：{share_url.strip()}")
+                except Exception:
+                    pass
             elif delivery == "orca" and auto_trigger:
                 if on_stage is not None:
                     on_stage("triggering")

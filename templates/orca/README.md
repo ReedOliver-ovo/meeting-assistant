@@ -96,3 +96,9 @@ orca automations create `
    ```
 
 > 提示：测试 `claim-next --json` 时如果正好认领了一个真实待处理数据包，其 `status.json` 的 `stage` 会变为 `generating_minutes`；若只想查看队列而不改变状态，优先使用 `.venv\Scripts\meeting-assistant.exe list-pending --json`。
+
+## 可选：联动在线 HTML 分享链接
+
+如果在 `config.toml` 的 `[publish]`（或 `.env` 的 `PUBLISH_*`）中配置了静态服务器信息，Automation 会在写入 `minutes.md` 并更新 `status.json` 后自动执行 `publish <bundle_dir> --json`，并在聊天窗推送时将在线链接置顶。
+
+会后在聊天窗里回复修订指令时，Bot 原地更新 `minutes.md` 后会再次调用 `publish` 复用同一个 `share_id` 覆盖远端页面，分享链接保持不变。未配置 `[publish]` 时该步骤自动跳过，只输出本地文件链接。

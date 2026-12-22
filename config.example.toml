@@ -63,3 +63,23 @@ max_keyframes = 8
 # 可选：填入你在 Orca 中创建的会议纪要 Automation ID；留空时 minutes.mode="auto" 自动走本地直出 minutes.md
 automation_id = ""
 auto_trigger = true
+
+[publish]
+# 可选：是否在本地生成 minutes.md 后自动渲染并发布单页 HTML（默认关闭）
+auto_publish = false
+# 发布方式：ssh（通过 SSH/SCP 原子发布到自建静态服务器）或 local_only（仅生成本地 minutes.html）
+provider = "ssh"
+# SSH 目标主机别名或 user@host（示例：my-vps 或 deploy@your-server-ip）
+ssh_target = ""
+# 远端静态站点目录（示例：/var/www/meeting-notes/m）
+remote_dir = ""
+# 公网访问根地址，不含末尾斜杠（示例：https://notes.example.com/m 或 https://your-server-ip/m）
+public_base_url = ""
+# 是否将人工重点打标帧（*_MARK.webp）压缩内联到单页 HTML 中
+include_mark_frames = true
+# 打标帧压缩后的最大宽度（像素，320~3840）
+mark_image_max_width = 1280
+# 打标帧 WebP 压缩质量（30~100）
+mark_image_quality = 80
+# 单份纪要最多内联的打标帧数量（0~32）
+max_mark_frames = 12

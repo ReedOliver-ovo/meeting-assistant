@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sys
 
 from meeting_assistant.bundle import MeetingBundle, MeetingMeta, _atomic_write_text
 from meeting_assistant.config import (
@@ -15,6 +16,7 @@ from meeting_assistant.config import (
     resolve_minutes_thinking_level,
 )
 from meeting_assistant.llm_client import call_llm_markdown
+from meeting_assistant.publisher import publish_bundle
 from meeting_assistant.timeline_merger import format_mmss
 from meeting_assistant.transcriber import select_frames_for_chunk
 
@@ -100,6 +102,7 @@ def generate_minutes(
     config: AppConfig,
     *,
     force: bool = False,
+    auto_publish: bool | None = None,
 ) -> Path:
     """在本地直接调用配置好的大模型读取 timeline.md 与关键帧生成 minutes.md。"""
     bundle = MeetingBundle(bundle_dir)
@@ -197,8 +200,24 @@ def generate_minutes(
             },
         )
         print(f"[minutes] 会议纪要生成完成（{minutes_bytes} 字节）：{minutes_path}")
-        return minutes_path
     except Exception as exc:
         safe_err = redact_secret(str(exc), api_key or None)
         bundle.write_status("failed", error=safe_err)
         raise
+
+    should_publish = config.publish.auto_publish if auto_publish is None else bool(auto_publish)
+    if should_publish:
+        try:
+            pub_res = publish_bundle(bundle.root, config)
+            if pub_res.share_url:
+                print(f"[publish] 已自动发布在线纪要：{pub_res.share_url}")
+            else:
+                print(f"[publish] 已自动生成本地单页 HTML：{pub_res.html_path}")
+        except Exception as pub_exc:
+            safe_pub_err = redact_secret(str(pub_exc))
+            print(
+                f"[publish] 警告：自动发布会议纪要 HTML 失败（本地 minutes.md 与 done 状态不受影响）：{safe_pub_err}",
+                file=sys.stderr,
+            )
+
+    return minutes_path

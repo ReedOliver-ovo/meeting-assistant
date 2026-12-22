@@ -15,8 +15,12 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 LlmProtocol = Literal["gemini", "openai"]
 MinutesMode = Literal["auto", "local", "orca", "none"]
+PublishProvider = Literal["ssh", "local_only"]
 VALID_THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high", "xhigh"})
 VALID_LLM_PROTOCOLS = frozenset({"gemini", "openai"})
+VALID_PUBLISH_PROVIDERS = frozenset({"ssh", "local_only"})
+_TRUE_BOOL_VALUES = frozenset({"true", "1", "yes", "on"})
+_FALSE_BOOL_VALUES = frozenset({"false", "0", "no", "off"})
 
 
 def normalize_thinking_level(value: str | int | None) -> str:
@@ -70,6 +74,28 @@ def _normalize_protocol(value: Any, *, allow_empty: bool = False, field_name: st
             f"无效的 {field_name} 配置 {value!r}：仅支持 gemini 或 openai。"
         )
     return raw
+
+
+def _normalize_publish_provider(value: Any, *, field_name: str = "publish.provider") -> str:
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return "ssh"
+    if raw not in VALID_PUBLISH_PROVIDERS:
+        raise ValueError(
+            f"无效的 {field_name} 配置 {value!r}：仅支持 ssh 或 local_only。"
+        )
+    return raw
+
+
+def _parse_bool_env(value: str, *, field_name: str) -> bool:
+    raw = value.strip().lower()
+    if raw in _TRUE_BOOL_VALUES:
+        return True
+    if raw in _FALSE_BOOL_VALUES:
+        return False
+    raise ValueError(
+        f"无效的 {field_name} 配置 {value!r}：仅支持 true/1/yes/on 或 false/0/no/off。"
+    )
 
 
 def _resolve_executable_path(value: Path | str) -> Path:
@@ -234,6 +260,33 @@ class OrcaConfig(BaseModel):
     auto_trigger: bool = True
 
 
+class PublishConfig(BaseModel):
+    auto_publish: bool = False
+    provider: PublishProvider = "ssh"
+    ssh_target: str = ""
+    remote_dir: str = ""
+    public_base_url: str = ""
+    include_mark_frames: bool = True
+    mark_image_max_width: int = Field(default=1280, ge=320, le=3840)
+    mark_image_quality: int = Field(default=80, ge=30, le=100)
+    max_mark_frames: int = Field(default=12, ge=0, le=32)
+
+    @field_validator("provider", mode="before")
+    @classmethod
+    def _validate_provider(cls, value: Any) -> str:
+        return _normalize_publish_provider(value, field_name="publish.provider")
+
+    @field_validator("ssh_target", "remote_dir", mode="before")
+    @classmethod
+    def _strip_publish_str(cls, value: Any) -> str:
+        return str(value or "").strip()
+
+    @field_validator("public_base_url", mode="before")
+    @classmethod
+    def _normalize_public_base_url(cls, value: Any) -> str:
+        return str(value or "").strip().rstrip("/")
+
+
 class AppConfig(BaseModel):
     paths: PathsConfig = Field(default_factory=PathsConfig)
     capture: CaptureConfig = Field(default_factory=CaptureConfig)
@@ -241,6 +294,7 @@ class AppConfig(BaseModel):
     transcribe: TranscribeConfig = Field(default_factory=TranscribeConfig)
     minutes: MinutesConfig = Field(default_factory=MinutesConfig)
     orca: OrcaConfig = Field(default_factory=OrcaConfig)
+    publish: PublishConfig = Field(default_factory=PublishConfig)
     config_file: Path | None = Field(default=None, exclude=True)
 
 
@@ -371,6 +425,34 @@ def _apply_env_overrides(cfg: AppConfig) -> AppConfig:
                 f"无效的 MAX_CONCURRENT_MEETINGS 配置 {max_concurrent!r}：必须为大于等于 1 的正整数。"
             )
         cfg.transcribe.max_concurrent_meetings = parsed_int
+
+    publish_auto = os.environ.get("PUBLISH_AUTO", "").strip()
+    if publish_auto:
+        cfg.publish.auto_publish = _parse_bool_env(publish_auto, field_name="PUBLISH_AUTO")
+
+    publish_provider = os.environ.get("PUBLISH_PROVIDER", "").strip()
+    if publish_provider:
+        cfg.publish.provider = _normalize_publish_provider(
+            publish_provider, field_name="PUBLISH_PROVIDER"
+        )  # type: ignore[assignment]
+
+    publish_ssh_target = os.environ.get("PUBLISH_SSH_TARGET", "").strip()
+    if publish_ssh_target:
+        cfg.publish.ssh_target = publish_ssh_target
+
+    publish_remote_dir = os.environ.get("PUBLISH_REMOTE_DIR", "").strip()
+    if publish_remote_dir:
+        cfg.publish.remote_dir = publish_remote_dir
+
+    publish_base_url = os.environ.get("PUBLISH_PUBLIC_BASE_URL", "").strip()
+    if publish_base_url:
+        cfg.publish.public_base_url = publish_base_url.rstrip("/")
+
+    publish_include_marks = os.environ.get("PUBLISH_INCLUDE_MARK_FRAMES", "").strip()
+    if publish_include_marks:
+        cfg.publish.include_mark_frames = _parse_bool_env(
+            publish_include_marks, field_name="PUBLISH_INCLUDE_MARK_FRAMES"
+        )
 
     return cfg
 

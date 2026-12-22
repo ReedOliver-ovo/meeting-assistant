@@ -43,6 +43,7 @@ from meeting_assistant.config import (
     MinutesConfig,
     OrcaConfig,
     PathsConfig,
+    PublishConfig,
     TranscribeConfig,
     get_llm_api_key,
     load_config,
@@ -56,8 +57,20 @@ from meeting_assistant.config import (
 )
 from meeting_assistant.frame_dedup import KeyframeDeduplicator
 from meeting_assistant import config as config_mod
+from meeting_assistant import html_renderer as html_renderer_mod
 from meeting_assistant import llm_client as llm_client_mod
 from meeting_assistant import minutes_generator as minutes_mod
+from meeting_assistant import publisher as publisher_mod
+from meeting_assistant.html_renderer import (
+    render_bundle_html,
+    render_minutes_markdown_to_html,
+)
+from meeting_assistant.publisher import (
+    generate_share_id,
+    is_valid_share_id,
+    publish_bundle,
+    unpublish_bundle,
+)
 from meeting_assistant.llm_client import (
     build_gemini_http_options,
     build_gemini_thinking_config,
@@ -1697,3 +1710,460 @@ class TestVendorAgnosticConfigAndDualProtocolLlm:
         assert failed_st.error is not None
         assert "minutes-secret-key" not in failed_st.error
         assert "[REDACTED]" in failed_st.error
+
+
+class TestHtmlRenderAndPublish:
+    @staticmethod
+    def _clear_publish_env(monkeypatch: pytest.MonkeyPatch) -> None:
+        for var in (
+            "PUBLISH_AUTO",
+            "PUBLISH_PROVIDER",
+            "PUBLISH_SSH_TARGET",
+            "PUBLISH_REMOTE_DIR",
+            "PUBLISH_PUBLIC_BASE_URL",
+            "PUBLISH_INCLUDE_MARK_FRAMES",
+            "LLM_API_KEY",
+            "MINUTES_API_KEY",
+            "GEMINI_API_KEY",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+    def test_publish_config_env_overrides_and_validation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._clear_publish_env(monkeypatch)
+        monkeypatch.setattr(config_mod, "PROJECT_ROOT", tmp_path)
+
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text(
+            "[publish]\n"
+            "auto_publish = false\n"
+            "provider = 'LOCAL_ONLY'\n"
+            "ssh_target = '  toml-vps  '\n"
+            "remote_dir = ' /srv/notes/m '\n"
+            "public_base_url = 'https://toml.example.com/m///'\n"
+            "include_mark_frames = true\n"
+            "mark_image_max_width = 1024\n"
+            "mark_image_quality = 75\n"
+            "max_mark_frames = 6\n",
+            encoding="utf-8",
+        )
+
+        # 1) config.toml 规范化加载
+        cfg = load_config(cfg_file)
+        assert cfg.publish.auto_publish is False
+        assert cfg.publish.provider == "local_only"
+        assert cfg.publish.ssh_target == "toml-vps"
+        assert cfg.publish.remote_dir == "/srv/notes/m"
+        assert cfg.publish.public_base_url == "https://toml.example.com/m"
+        assert cfg.publish.include_mark_frames is True
+        assert cfg.publish.mark_image_max_width == 1024
+        assert cfg.publish.mark_image_quality == 75
+        assert cfg.publish.max_mark_frames == 6
+
+        # 2) .env 覆盖 config.toml；空串不覆盖；系统环境变量优先于 .env
+        (tmp_path / ".env").write_text(
+            "PUBLISH_AUTO=yes\n"
+            "PUBLISH_PROVIDER=SSH\n"
+            "PUBLISH_SSH_TARGET=my-vps\n"
+            "PUBLISH_REMOTE_DIR=\n"
+            "PUBLISH_PUBLIC_BASE_URL=https://notes.example.com/m/\n"
+            "PUBLISH_INCLUDE_MARK_FRAMES=0\n",
+            encoding="utf-8",
+        )
+        cfg_env = load_config(cfg_file)
+        assert cfg_env.publish.auto_publish is True
+        assert cfg_env.publish.provider == "ssh"
+        assert cfg_env.publish.ssh_target == "my-vps"
+        assert cfg_env.publish.remote_dir == "/srv/notes/m"  # 空串未覆盖
+        assert cfg_env.publish.public_base_url == "https://notes.example.com/m"
+        assert cfg_env.publish.include_mark_frames is False
+
+        # 3) 非法值校验
+        with pytest.raises(ValueError, match="publish.provider"):
+            PublishConfig(provider="ftp")  # type: ignore[arg-type]
+
+        monkeypatch.setenv("PUBLISH_AUTO", "maybe")
+        with pytest.raises(ValueError, match="PUBLISH_AUTO"):
+            load_config(cfg_file)
+
+        monkeypatch.setenv("PUBLISH_AUTO", "on")
+        monkeypatch.setenv("PUBLISH_PROVIDER", "s3")
+        with pytest.raises(ValueError, match="PUBLISH_PROVIDER"):
+            load_config(cfg_file)
+
+    def test_render_minutes_html_granola_xss_and_mark_frames(self, tmp_path: Path) -> None:
+        sample_md = """# 订单引擎流式重构评审
+
+> 2026-03-10 · 42 分钟 · 参会：Alice、Bob
+
+## 一、会议主题
+评审 `StreamFileParser` 与事件总线解耦方案，明确首期灰度范围与风险边界。
+
+## 二、关键结论
+
+### 解析器流水线拆分
+- 将大文件解析拆分为流式分片与异步落库两阶段
+  - 使用 `ChunkBuffer` 控制峰值内存不超过 256MB
+  - 保留兼容开关 `legacy_parser_enabled` 方便回滚
+- 严禁未转义脚本执行：<script>alert('xss')</script> 与 <img src=x onerror=alert(1)>
+  - 危险链接 [点我](javascript:alert(1)) 与 [内联页](data:text/html,<script>1</script>) 应被过滤
+  - 正常外链 [架构文档](https://docs.example.com/arch) 应保留
+
+```python
+def parse(chunk: bytes) -> int:
+    # ## 代码块里的假标题不应切分章节
+    return len(chunk)
+```
+
+## 三、待办任务清单
+> 统一截止日期：2026-03-15
+
+| 优先级 | 待办 | 责任人 | 产出物/验收方式 | 会议依据 |
+| --- | --- | --- | --- | --- |
+| P0 | 完成 `ChunkBuffer` 压测脚本 | Alice | 压测报告与单测全绿 | 05:12 |
+| P1 | 补齐兼容开关配置 | Bob | `config.toml` 示例更新 | 12:40 |
+| P2 | 归档旧版接口文档 | 待确认 | 变更说明合并 | 28:05 |
+
+## 四、建议实施顺序
+1. 先合入基础流式接口与单元测试
+2. 在测试环境开启灰度并压测内存水位
+3. 确认指标达标后再切换默认开关
+
+## 五、待确认
+- 灰度放量比例是否从 10% 起步（定位 `[31:20]`）
+"""
+        # 构造两张宽 1920 的打标帧，测试缩放到 max_width=640 并内联 WebP
+        mark_1 = tmp_path / "f_0001_01m15s_MARK.webp"
+        mark_2 = tmp_path / "f_0002_05m30s_MARK.webp"
+        _solid_image(1920, 1080, 90).save(mark_1, format="WEBP", quality=85)
+        _solid_image(800, 450, 160).save(mark_2, format="WEBP", quality=85)
+
+        html_out, embedded = render_minutes_markdown_to_html(
+            sample_md,
+            mark_frames=[
+                (mark_1, 75.0, "流水线架构图"),
+                (mark_2, 330.0, ""),
+            ],
+            mark_image_max_width=640,
+            mark_image_quality=75,
+        )
+
+        assert embedded == 2
+        assert '<meta name="robots" content="noindex, nofollow, noarchive" />' in html_out
+        assert "<title>订单引擎流式重构评审 · Meeting Notes</title>" in html_out
+        assert 'id="sec-1"' in html_out and 'id="sec-5"' in html_out
+        assert 'id="sec-6"' not in html_out  # 代码块内的 "## " 不得错误切分章节
+        assert 'class="theme-lead"' in html_out
+        assert 'class="topic-title"' in html_out
+        assert 'class="granola-tree"' in html_out
+        assert 'class="tree-main"' in html_out
+        assert 'class="tree-sub"' in html_out
+        assert 'class="note-banner"' in html_out
+        assert 'class="table-wrap"' in html_out
+        assert 'class="prio-badge prio-p0"' in html_out
+        assert 'class="prio-badge prio-p1"' in html_out
+        assert 'class="prio-badge prio-p2"' in html_out
+        assert 'class="step-list"' in html_out and 'class="step-num"' in html_out
+        assert "section-confirm" in html_out and 'class="confirm-list"' in html_out
+        assert "<code>ChunkBuffer</code>" in html_out
+        assert "<pre><code" in html_out
+
+        # XSS 防护断言：正文里的 <script> 与 onerror= 必须被转义，危险协议不可出现在 href 中
+        assert "<script>alert('xss')</script>" not in html_out
+        assert "&lt;script&gt;alert('xss')&lt;/script&gt;" in html_out
+        assert "<img src=x onerror=alert(1)>" not in html_out
+        assert "&lt;img src=x onerror=alert(1)&gt;" in html_out
+        assert "href=\"javascript:" not in html_out.lower()
+        assert "href=\"data:" not in html_out.lower()
+        assert 'href="https://docs.example.com/arch"' in html_out
+        assert 'rel="noopener noreferrer"' in html_out
+
+        # 内嵌 raw-markdown JSON 可 100% 还原原始 Markdown 正文
+        raw_marker = '<script type="application/json" id="raw-markdown">'
+        start_idx = html_out.index(raw_marker) + len(raw_marker)
+        end_idx = html_out.index("</script>", start_idx)
+        assert json.loads(html_out[start_idx:end_idx]) == sample_md.strip()
+
+        # 打标帧内联、灯箱与备注兜底
+        assert 'id="sec-frames"' in html_out
+        assert 'href="#sec-frames"' in html_out
+        assert "data:image/webp;base64," in html_out
+        assert "流水线架构图" in html_out
+        assert "重点标记画面" in html_out
+        assert 'id="lightbox"' in html_out
+
+        # 无首行元信息时使用 meta.json 回退；不传打标帧时自动隐藏图片区块和锚点
+        minimal_md = "# 简洁纪要\n\n## 一、会议主题\n确认发布排期。\n"
+        meta = MeetingMeta(
+            meeting_id="2026-03-11_09-00-00",
+            created_at="2026-03-11T09:00:00+08:00",
+            duration_sec=125.0,
+        )
+        html_no_img, embedded_none = render_minutes_markdown_to_html(
+            minimal_md,
+            meta=meta,
+            mark_frames=[],
+        )
+        assert embedded_none == 0
+        assert "2026-03-11" in html_no_img
+        assert "02:05" in html_no_img
+        assert 'id="sec-frames"' not in html_no_img
+        assert 'href="#sec-frames"' not in html_no_img
+
+        # bundle 渲染与 include_mark_frames=False 验证
+        bundle = MeetingBundle(tmp_path / "bundle_render")
+        bundle.ensure_dirs()
+        (bundle.root / "minutes.md").write_text(sample_md, encoding="utf-8")
+        _solid_image(1600, 900, 120).save(bundle.frames_dir / "f_0001_00m45s_MARK.webp", format="WEBP")
+        _solid_image(1600, 900, 80).save(bundle.frames_dir / "f_0002_01m30s_MARK.webp", format="WEBP")
+        bundle.write_meta(
+            MeetingMeta(
+                meeting_id="bundle_render",
+                duration_sec=180.0,
+                frames=[
+                    FrameEntry(offset_sec=45.0, file="f_0001_00m45s_MARK.webp", is_mark=True),
+                ],
+                marks=[
+                    MarkEntry(offset_sec=45.0, note="重点架构图", frame_file="f_0001_00m45s_MARK.webp"),
+                ],
+            )
+        )
+        cfg = AppConfig(publish=PublishConfig(include_mark_frames=True, mark_image_max_width=640))
+        res_with_imgs = render_bundle_html(bundle.root, cfg)
+        assert res_with_imgs.html_path == bundle.root / "minutes.html"
+        assert res_with_imgs.html_path.is_file()
+        assert res_with_imgs.title == "订单引擎流式重构评审"
+        # 1 张来自 meta.frames + 1 张来自 frames/*_MARK.webp 兜底扫描
+        assert res_with_imgs.mark_frames_embedded == 2
+        assert "重点架构图" in res_with_imgs.html_path.read_text(encoding="utf-8")
+
+        res_no_imgs = render_bundle_html(bundle.root, cfg, include_mark_frames=False)
+        assert res_no_imgs.mark_frames_embedded == 0
+        assert 'id="sec-frames"' not in res_no_imgs.html_path.read_text(encoding="utf-8")
+
+    def test_publish_and_unpublish_local_only_and_ssh_atomic(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._clear_publish_env(monkeypatch)
+        assert len(generate_share_id()) == 24
+        assert is_valid_share_id(generate_share_id())
+        assert not is_valid_share_id("../etc/passwd")
+        assert not is_valid_share_id("short")
+        assert not is_valid_share_id("abc;rm -rf /")
+
+        bundle = MeetingBundle(tmp_path / "2026-03-12_10-00-00_发布测试")
+        bundle.ensure_dirs()
+        (bundle.root / "minutes.md").write_text(
+            "# 发布测试\n\n## 一、会议主题\n验证静态发布。\n",
+            encoding="utf-8",
+        )
+        bundle.write_meta(MeetingMeta(meeting_id="2026-03-12_10-00-00_发布测试", duration_sec=60.0))
+        bundle.write_status("done", stats={"minutes_file": "minutes.md", "utterance_count": 10})
+
+        # 1) local_only 模式
+        cfg_local = AppConfig(publish=PublishConfig(provider="local_only"))
+        res_local = publish_bundle(bundle.root, cfg_local)
+        assert res_local.provider == "local_only"
+        assert res_local.share_id == ""
+        assert res_local.share_url == ""
+        assert res_local.reused_id is False
+        assert res_local.html_path == bundle.root / "minutes.html"
+        st_local = bundle.read_status()
+        assert st_local is not None
+        assert st_local.stage == "done"
+        assert st_local.stats["utterance_count"] == 10
+        assert st_local.stats["html_file"] == "minutes.html"
+
+        # 2) ssh 模式缺必填配置报中文 ValueError
+        cfg_missing = AppConfig(publish=PublishConfig(provider="ssh", ssh_target="my-vps"))
+        with pytest.raises(ValueError, match="SSH 发布配置不完整"):
+            publish_bundle(bundle.root, cfg_missing)
+
+        # 3) ssh 模式首次发布 + 二次复用 + --new-id + unpublish（Mock subprocess.run）
+        recorded_cmds: list[list[str]] = []
+
+        def _fake_run(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+            recorded_cmds.append(list(cmd))
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(publisher_mod.subprocess, "run", _fake_run)
+
+        cfg_ssh = AppConfig(
+            publish=PublishConfig(
+                provider="ssh",
+                ssh_target="my-vps",
+                remote_dir="/var/www/meeting-notes/m",
+                public_base_url="https://notes.example.com/m/",
+            )
+        )
+        res1 = publish_bundle(bundle.root, cfg_ssh)
+        assert res1.provider == "ssh"
+        assert res1.reused_id is False
+        assert len(res1.share_id) == 24
+        assert is_valid_share_id(res1.share_id)
+        assert res1.share_url == f"https://notes.example.com/m/{res1.share_id}"
+        assert len(recorded_cmds) == 3
+        assert recorded_cmds[0][0] == "ssh" and "mkdir -p /var/www/meeting-notes/m" in recorded_cmds[0][-1]
+        assert recorded_cmds[1][0] == "scp" and recorded_cmds[1][-1].endswith(f"{res1.share_id}.html.tmp")
+        assert recorded_cmds[2][0] == "ssh" and "chmod 644" in recorded_cmds[2][-1] and "mv -f" in recorded_cmds[2][-1]
+        assert f"{res1.share_id}.html.tmp" in recorded_cmds[2][-1]
+        assert f"{res1.share_id}.html" in recorded_cmds[2][-1]
+
+        st1 = bundle.read_status()
+        assert st1 is not None
+        assert st1.stage == "done"
+        assert st1.stats["utterance_count"] == 10
+        assert st1.stats["share_id"] == res1.share_id
+        assert st1.stats["share_url"] == res1.share_url
+        assert st1.stats["published_at"]
+
+        # 二次发布：原地复用同一 share_id
+        recorded_cmds.clear()
+        res2 = publish_bundle(bundle.root, cfg_ssh)
+        assert res2.reused_id is True
+        assert res2.share_id == res1.share_id
+        assert res2.share_url == res1.share_url
+
+        # new_id=True：强制换新 ID
+        res3 = publish_bundle(bundle.root, cfg_ssh, new_id=True)
+        assert res3.reused_id is False
+        assert res3.share_id != res1.share_id
+        assert res3.share_url == f"https://notes.example.com/m/{res3.share_id}"
+
+        # unpublish：删除远端文件并清理状态
+        recorded_cmds.clear()
+        removed = unpublish_bundle(bundle.root, cfg_ssh)
+        assert removed == res3.share_id
+        assert len(recorded_cmds) == 1
+        assert recorded_cmds[0][0] == "ssh"
+        assert "rm -f" in recorded_cmds[0][-1]
+        assert f"{res3.share_id}.html" in recorded_cmds[0][-1]
+        assert f"{res3.share_id}.html.tmp" in recorded_cmds[0][-1]
+
+        st_unpub = bundle.read_status()
+        assert st_unpub is not None
+        assert st_unpub.stage == "done"
+        assert st_unpub.stats["share_id"] == ""
+        assert st_unpub.stats["share_url"] == ""
+        assert st_unpub.stats["unpublished_at"]
+
+        # 再次撤回安全返回 None
+        assert unpublish_bundle(bundle.root, cfg_ssh) is None
+
+        # 撤回后再次 publish 必须生成新 share_id（不复用旧链接）
+        res4 = publish_bundle(bundle.root, cfg_ssh)
+        assert res4.reused_id is False
+        assert res4.share_id != res3.share_id
+
+        # 篡改 status.json 注入非法 share_id 时 unpublish 必须拒绝
+        bundle.write_status("done", stats={"share_id": "../evil;rm -rf /"})
+        with pytest.raises(ValueError, match="share_id 非法"):
+            unpublish_bundle(bundle.root, cfg_ssh)
+
+    def test_cli_publish_commands_and_generate_minutes_auto_publish(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        self._clear_publish_env(monkeypatch)
+        monkeypatch.setattr(config_mod, "PROJECT_ROOT", tmp_path)
+
+        records_root = tmp_path / "records"
+        bundle = MeetingBundle(records_root / "2026-03-13_15-00-00_CLI验收")
+        bundle.ensure_dirs()
+        _solid_image(1280, 720, 100).save(bundle.frames_dir / "f_0001_00m10s_MARK.webp", format="WEBP")
+        bundle.write_meta(
+            MeetingMeta(
+                meeting_id="2026-03-13_15-00-00_CLI验收",
+                title="CLI验收",
+                duration_sec=90.0,
+                frames=[FrameEntry(offset_sec=10.0, file="f_0001_00m10s_MARK.webp", is_mark=True)],
+            )
+        )
+        bundle.write_timeline("# 会议时间轴\n\n- [00:10-00:20] Speaker 1：敲定 HTML 发布方案。\n")
+        bundle.write_status("ready_for_minutes")
+
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text(
+            f"[paths]\nrecords_root = '{records_root.as_posix()}'\n\n"
+            "[minutes]\nmode = 'local'\n\n"
+            "[publish]\n"
+            "auto_publish = true\n"
+            "provider = 'ssh'\n"
+            "ssh_target = 'my-vps'\n"
+            "remote_dir = '/var/www/meeting-notes/m'\n"
+            "public_base_url = 'https://notes.example.com/m'\n",
+            encoding="utf-8",
+        )
+
+        monkeypatch.setenv("LLM_API_KEY", "test-key")
+        monkeypatch.setattr(
+            minutes_mod,
+            "call_llm_markdown",
+            lambda **kwargs: "# CLI 验收纪要\n\n## 一、会议主题\n确认自动发布流程。\n",
+        )
+        monkeypatch.setattr(
+            publisher_mod.subprocess,
+            "run",
+            lambda cmd, **kwargs: SimpleNamespace(returncode=0, stdout="", stderr=""),
+        )
+
+        # 1) generate_minutes 在 auto_publish=True 时自动发布并写入 share_url
+        cfg = load_config(cfg_file)
+        generate_minutes(bundle.root, cfg)
+        st_auto = bundle.read_status()
+        assert st_auto is not None
+        assert st_auto.stage == "done"
+        assert str(st_auto.stats.get("share_url", "")).startswith("https://notes.example.com/m/")
+        first_id = str(st_auto.stats["share_id"])
+
+        # 2) 自动发布失败时不得回滚 done 状态或抛出异常
+        def _fail_publish(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("SSH 连接超时")
+
+        monkeypatch.setattr(minutes_mod, "publish_bundle", _fail_publish)
+        out_path = generate_minutes(bundle.root, cfg, force=True)
+        assert out_path.is_file()
+        st_still_done = bundle.read_status()
+        assert st_still_done is not None
+        assert st_still_done.stage == "done"
+        assert "自动发布会议纪要 HTML 失败" in capsys.readouterr().err
+
+        # 恢复 publish_bundle 以测 CLI 命令
+        monkeypatch.setattr(minutes_mod, "publish_bundle", publish_bundle)
+
+        # 3) CLI render-html --no-images
+        rc_render = cli_main(
+            ["render-html", str(bundle.root), "--no-images", "--config", str(cfg_file)]
+        )
+        assert rc_render == 0
+        out_render = capsys.readouterr().out
+        assert "内联打标帧 0 张" in out_render
+
+        # 4) CLI publish --json（复用原 ID）
+        rc_pub = cli_main(["publish", str(bundle.root), "--json", "--config", str(cfg_file)])
+        assert rc_pub == 0
+        pub_payload = json.loads(capsys.readouterr().out)
+        assert pub_payload["share_id"] == first_id
+        assert pub_payload["reused_id"] is True
+        assert pub_payload["provider"] == "ssh"
+        assert pub_payload["mark_frames_embedded"] == 1
+
+        # 5) CLI publish --new-id --json
+        rc_pub_new = cli_main(
+            ["publish", str(bundle.root), "--new-id", "--json", "--config", str(cfg_file)]
+        )
+        assert rc_pub_new == 0
+        pub_new_payload = json.loads(capsys.readouterr().out)
+        assert pub_new_payload["share_id"] != first_id
+        assert pub_new_payload["reused_id"] is False
+
+        # 6) CLI unpublish
+        rc_unpub = cli_main(["unpublish", str(bundle.root), "--config", str(cfg_file)])
+        assert rc_unpub == 0
+        assert pub_new_payload["share_id"] in capsys.readouterr().out
+
+        # 7) CLI minutes --publish（即使复用已有 minutes.md 也会发布一次）
+        rc_min_pub = cli_main(["minutes", str(bundle.root), "--publish", "--config", str(cfg_file)])
+        assert rc_min_pub == 0
+        out_min_pub = capsys.readouterr().out
+        assert "在线分享链接：https://notes.example.com/m/" in out_min_pub

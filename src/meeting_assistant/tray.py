@@ -22,6 +22,7 @@ import pystray
 from PIL import Image, ImageDraw
 
 from meeting_assistant.audio_capture import AudioCaptureMode
+from meeting_assistant.bundle import MeetingBundle
 from meeting_assistant.config import (
     PROJECT_ROOT,
     AppConfig,
@@ -2053,6 +2054,16 @@ class MeetingTrayApp:
                 auto_trigger=True,
                 on_stage=_on_stage,
             )
+            share_url = ""
+            try:
+                cur_status = MeetingBundle(job.bundle_dir).read_status()
+                raw_url = (cur_status.stats or {}).get("share_url", "") if cur_status else ""
+                if isinstance(raw_url, str) and raw_url.strip():
+                    share_url = raw_url.strip()
+            except Exception:
+                pass
+            if share_url:
+                print(f"[tray] 在线纪要分享链接（#{job.job_id}）：{share_url}")
             with self._bg_jobs_lock:
                 job.stage = "done"
                 job.error = ""

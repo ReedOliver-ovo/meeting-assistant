@@ -12,7 +12,9 @@ from typing import Any
 
 from meeting_assistant.bundle import claim_next_pending_bundle, scan_pending_bundles
 from meeting_assistant.config import AppConfig, load_config
+from meeting_assistant.html_renderer import render_bundle_html
 from meeting_assistant.minutes_generator import generate_minutes
+from meeting_assistant.publisher import publish_bundle, unpublish_bundle
 from meeting_assistant.timeline_merger import format_mmss
 from meeting_assistant.transcriber import transcribe_bundle
 from meeting_assistant.video_importer import import_video
@@ -81,8 +83,69 @@ def _cmd_transcribe(args: argparse.Namespace, config: AppConfig) -> int:
 
 
 def _cmd_minutes(args: argparse.Namespace, config: AppConfig) -> int:
-    out_path = generate_minutes(args.bundle_dir, config, force=bool(args.force))
+    explicit_publish = bool(getattr(args, "publish", False))
+    out_path = generate_minutes(
+        args.bundle_dir,
+        config,
+        force=bool(args.force),
+        auto_publish=False if explicit_publish else None,
+    )
     print(f"[minutes] 已输出会议纪要：{out_path}")
+    if explicit_publish:
+        res = publish_bundle(args.bundle_dir, config)
+        if res.share_url:
+            print(f"[publish] 在线分享链接：{res.share_url}")
+        else:
+            print(f"[publish] 已生成本地单页 HTML：{res.html_path}")
+    return 0
+
+
+def _cmd_render_html(args: argparse.Namespace, config: AppConfig) -> int:
+    include_marks = False if bool(args.no_images) else None
+    res = render_bundle_html(args.bundle_dir, config, include_mark_frames=include_marks)
+    print(
+        f"[render-html] 已生成单页 HTML（{res.bytes_size} 字节，"
+        f"内联打标帧 {res.mark_frames_embedded} 张）：{res.html_path}"
+    )
+    return 0
+
+
+def _cmd_publish(args: argparse.Namespace, config: AppConfig) -> int:
+    include_marks = False if bool(args.no_images) else None
+    res = publish_bundle(
+        args.bundle_dir,
+        config,
+        include_mark_frames=include_marks,
+        new_id=bool(args.new_id),
+    )
+    if args.json:
+        payload = {
+            "bundle_dir": str(res.bundle_dir),
+            "html_path": str(res.html_path),
+            "share_id": res.share_id,
+            "share_url": res.share_url,
+            "reused_id": res.reused_id,
+            "mark_frames_embedded": res.mark_frames_embedded,
+            "provider": res.provider,
+        }
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+
+    print(f"[publish] 本地单页 HTML：{res.html_path}")
+    if res.share_url:
+        reuse_note = "（已复用原链接并原地刷新）" if res.reused_id else "（新生成链接）"
+        print(f"[publish] 在线分享链接：{res.share_url} {reuse_note}")
+    else:
+        print("[publish] 当前发布模式为 local_only，仅完成本地 HTML 渲染。")
+    return 0
+
+
+def _cmd_unpublish(args: argparse.Namespace, config: AppConfig) -> int:
+    removed_id = unpublish_bundle(args.bundle_dir, config)
+    if removed_id is None:
+        print("[unpublish] 该会议数据包尚无已发布的在线分享链接，无需撤回。")
+        return 0
+    print(f"[unpublish] 已撤回远端分享页面（share_id={removed_id}）。")
     return 0
 
 
@@ -255,7 +318,39 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_min.add_argument("bundle_dir", type=Path, help="会议数据包目录路径")
     p_min.add_argument("--force", action="store_true", help="忽略已有 minutes.md，强制重新生成")
+    p_min.add_argument("--publish", action="store_true", help="生成纪要后立即渲染并发布单页 HTML")
     p_min.set_defaults(handler=_cmd_minutes)
+
+    # render-html
+    p_html = subparsers.add_parser(
+        "render-html",
+        parents=[common],
+        help="将会议数据包中的 minutes.md 渲染为 Granola 风格自包含单页 minutes.html",
+    )
+    p_html.add_argument("bundle_dir", type=Path, help="会议数据包目录路径")
+    p_html.add_argument("--no-images", action="store_true", help="不内联人工打标帧截图，仅输出纯文本排版")
+    p_html.set_defaults(handler=_cmd_render_html)
+
+    # publish
+    p_pub = subparsers.add_parser(
+        "publish",
+        parents=[common],
+        help="渲染 minutes.html 并按 [publish] 配置发布（支持 SSH/SCP 原子上线或 local_only）",
+    )
+    p_pub.add_argument("bundle_dir", type=Path, help="会议数据包目录路径")
+    p_pub.add_argument("--no-images", action="store_true", help="不内联人工打标帧截图")
+    p_pub.add_argument("--new-id", action="store_true", help="忽略已有 share_id，强制生成新的随机分享链接")
+    p_pub.add_argument("--json", action="store_true", help="以 JSON 格式输出发布结果")
+    p_pub.set_defaults(handler=_cmd_publish)
+
+    # unpublish
+    p_unpub = subparsers.add_parser(
+        "unpublish",
+        parents=[common],
+        help="从远端服务器撤回已发布的会议纪要 HTML 并清理本地分享状态",
+    )
+    p_unpub.add_argument("bundle_dir", type=Path, help="会议数据包目录路径")
+    p_unpub.set_defaults(handler=_cmd_unpublish)
 
     # precheck
     p_pre = subparsers.add_parser(
