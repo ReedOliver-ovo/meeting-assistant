@@ -6,6 +6,7 @@ build-backend = "hatchling.build"
 name = "meeting-assistant"
 version = "1.0.0"
 description = "Windows 会议助手：双轨录音与画面关键帧采集、多模态混合转写、本地声纹认人、本地直出纪要与单页 HTML 分享"
+license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
     "google-genai>=1.0.0",
