@@ -7,12 +7,27 @@ import importlib
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
 from meeting_assistant.bundle import claim_next_pending_bundle, scan_pending_bundles
-from meeting_assistant.config import AppConfig, load_config
+from meeting_assistant.config import (
+    AppConfig,
+    load_config,
+    resolve_local_models_dir,
+    resolve_local_voices_dir,
+)
 from meeting_assistant.html_renderer import render_bundle_html
+from meeting_assistant.local_speech import (
+    VoiceprintStore,
+    download_models,
+    get_sherpa_version,
+    inspect_models_status,
+    is_sherpa_available,
+    parse_timestamp_sec,
+    resolve_model_artifact,
+)
 from meeting_assistant.minutes_generator import generate_minutes
 from meeting_assistant.publisher import publish_bundle, unpublish_bundle
 from meeting_assistant.timeline_merger import format_mmss
@@ -73,7 +88,13 @@ def _cmd_import_video(args: argparse.Namespace, config: AppConfig) -> int:
 
 
 def _cmd_transcribe(args: argparse.Namespace, config: AppConfig) -> int:
-    transcribe_bundle(args.bundle_dir, config, force=bool(args.force))
+    fusion_mode = getattr(args, "fusion_mode", None)
+    transcribe_bundle(
+        args.bundle_dir,
+        config,
+        force=bool(args.force),
+        fusion_mode=fusion_mode,
+    )
     if args.minutes:
         out_path = generate_minutes(args.bundle_dir, config, force=bool(args.force))
         print(f"[minutes] 已输出会议纪要：{out_path}")
@@ -242,6 +263,167 @@ def _cmd_trigger_bot(args: argparse.Namespace, config: AppConfig) -> int:
     return trigger_orca_bot(config)
 
 
+def _format_size_human(num_bytes: int) -> str:
+    if num_bytes <= 0:
+        return "-"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes / (1024 * 1024):.1f} MB"
+
+
+def _cmd_speech_status(args: argparse.Namespace, config: AppConfig) -> int:
+    ls = config.local_speech
+    models_dir = resolve_local_models_dir(config)
+    voices_dir = resolve_local_voices_dir(config)
+    sherpa_installed = is_sherpa_available()
+    sherpa_version = get_sherpa_version()
+    models_status = inspect_models_status(models_dir, ls.asr_preset)
+    voices = VoiceprintStore(voices_dir).list_voices()
+
+    payload = {
+        "sherpa_onnx": {
+            "installed": sherpa_installed,
+            "version": sherpa_version,
+        },
+        "config": {
+            "enabled": ls.enabled,
+            "vad_enabled": ls.vad_enabled,
+            "speaker_enabled": ls.speaker_enabled,
+            "asr_enabled": ls.asr_enabled,
+            "asr_fusion_mode": ls.asr_fusion_mode,
+            "asr_preset": ls.asr_preset,
+            "provider": ls.provider,
+            "num_threads": ls.num_threads,
+            "idle_unload_sec": ls.idle_unload_sec,
+            "offline_fallback": ls.offline_fallback,
+            "models_dir": str(models_dir),
+            "voices_dir": str(voices_dir),
+        },
+        "models": models_status,
+        "voices_count": len(voices),
+    }
+
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
+    ver_str = f"已安装 (v{sherpa_version})" if sherpa_installed else "未安装（可执行 pip install -e \".[local-speech]\"）"
+    print(f"[speech] sherpa-onnx: {ver_str}")
+    print(
+        f"[speech] 配置: enabled={ls.enabled} | mode={ls.asr_fusion_mode} | "
+        f"preset={ls.asr_preset} | provider={ls.provider} | threads={ls.num_threads} | "
+        f"idle_unload={ls.idle_unload_sec}s"
+    )
+    print(f"[speech] 模型目录: {models_dir}")
+    print(f"[speech] 声纹目录: {voices_dir}（已注册 {len(voices)} 人）")
+    print(f"{'模型键':<24} {'组件':<10} {'状态':<8} {'体积':<12} {'路径'}")
+    print("-" * 100)
+    for key, info in models_status.items():
+        status_str = "就绪" if info["ready"] else "缺失"
+        size_str = _format_size_human(int(info.get("size_bytes", 0)))
+        path_str = str(info.get("path") or "-")
+        print(
+            f"{key:<24} {info['component']:<10} {status_str:<8} {size_str:<12} {path_str}"
+        )
+    return 0
+
+
+def _cmd_speech_download(args: argparse.Namespace, config: AppConfig) -> int:
+    preset = (args.preset or config.local_speech.asr_preset).strip().lower()
+    components: set[str] | None = None
+    if args.only:
+        components = {
+            item.strip().lower()
+            for item in str(args.only).split(",")
+            if item.strip()
+        }
+    models_dir = resolve_local_models_dir(config)
+    t0 = time.monotonic()
+    installed = download_models(
+        models_dir,
+        asr_preset=preset,
+        components=components,
+        force=bool(args.force),
+    )
+    elapsed = time.monotonic() - t0
+    print(
+        f"[speech] 模型准备完成（共 {len(installed)} 项，耗时 {elapsed:.1f}s），目录：{models_dir}"
+    )
+    return 0
+
+
+def _cmd_voices_list(args: argparse.Namespace, config: AppConfig) -> int:
+    voices_dir = resolve_local_voices_dir(config)
+    rows = VoiceprintStore(voices_dir).list_voices()
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return 0
+
+    if not rows:
+        print(f"[voices] 团队声纹花名册为空（目录：{voices_dir}）。")
+        return 0
+
+    print(f"{'姓名':<18} {'样本数':<8} {'向量维度':<10} {'更新时间'}")
+    print("-" * 68)
+    for row in rows:
+        print(
+            f"{row['name']:<18} "
+            f"{int(row['sample_count']):<8} "
+            f"{int(row['embedding_dim']):<10} "
+            f"{row.get('updated_at', '-')}"
+        )
+    return 0
+
+
+def _cmd_voices_enroll(args: argparse.Namespace, config: AppConfig) -> int:
+    if not is_sherpa_available():
+        print(
+            "[voices] 未安装 sherpa-onnx，无法提取声纹。请先安装可选依赖 `.[local-speech]`。",
+            file=sys.stderr,
+        )
+        return 1
+
+    models_dir = resolve_local_models_dir(config)
+    emb_art = resolve_model_artifact(models_dir, "speaker_embedding")
+    if emb_art is None:
+        print(
+            "[voices] 未检测到 CAM++ 声纹模型，请先运行 `meeting-assistant speech download --only speaker`。",
+            file=sys.stderr,
+        )
+        return 1
+
+    start_sec = parse_timestamp_sec(args.start) if args.start is not None else None
+    end_sec = parse_timestamp_sec(args.end) if args.end is not None else None
+
+    voices_dir = resolve_local_voices_dir(config)
+    store = VoiceprintStore(voices_dir)
+    info = store.enroll(
+        args.name,
+        args.audio_path,
+        config.paths.ffmpeg_path,
+        emb_art["model"],
+        start_sec=start_sec,
+        end_sec=end_sec,
+        num_threads=config.local_speech.num_threads,
+        provider=config.local_speech.provider,
+    )
+    print(
+        f"[voices] 已注册声纹：{info['name']}（累计样本 {info['sample_count']} 条，"
+        f"本次时长 {info['duration_sec']:.2f}s，维度 {info['embedding_dim']}）"
+    )
+    return 0
+
+
+def _cmd_voices_remove(args: argparse.Namespace, config: AppConfig) -> int:
+    voices_dir = resolve_local_voices_dir(config)
+    removed = VoiceprintStore(voices_dir).remove(args.name)
+    if not removed:
+        print(f"[voices] 声纹花名册中未找到：{args.name}", file=sys.stderr)
+        return 1
+    print(f"[voices] 已从声纹花名册移除：{args.name}")
+    return 0
+
+
 def _cmd_deferred_module(
     module_name: str,
     entry_func: str,
@@ -273,7 +455,7 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument(
         "--config",
         type=Path,
-        default=None,
+        default=argparse.SUPPRESS,
         help="指定 config.toml 配置文件路径（默认自动查找项目根目录下的 config.toml）",
     )
 
@@ -306,6 +488,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_tr.add_argument("bundle_dir", type=Path, help="会议数据包目录路径")
     p_tr.add_argument("--force", action="store_true", help="忽略已有切片缓存，强制重跑转写")
+    p_tr.add_argument(
+        "--fusion-mode",
+        choices=("hybrid", "local_asr_llm_vision", "local_only", "cloud_only"),
+        default=None,
+        help="临时指定本次转写的本地 ASR 融合模式（hybrid | local_asr_llm_vision | local_only | cloud_only）",
+    )
     p_tr.add_argument("--minutes", action="store_true", help="转写完成后立即在本地生成 minutes.md 会议纪要")
     p_tr.add_argument("--trigger-bot", action="store_true", help="转写完成后触发 Orca Automation")
     p_tr.set_defaults(handler=_cmd_transcribe)
@@ -396,6 +584,96 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_tb.set_defaults(handler=_cmd_trigger_bot)
 
+    # speech
+    p_speech = subparsers.add_parser(
+        "speech",
+        parents=[common],
+        help="管理本地语音引擎（sherpa-onnx）模型状态与下载",
+    )
+    speech_sub = p_speech.add_subparsers(dest="speech_command", required=True)
+
+    p_speech_status = speech_sub.add_parser(
+        "status",
+        parents=[common],
+        help="查看 sherpa-onnx 安装状态、本地语音配置、模型就绪情况与花名册人数",
+    )
+    p_speech_status.add_argument(
+        "--json",
+        action="store_true",
+        help="以 JSON 格式输出状态信息",
+    )
+    p_speech_status.set_defaults(handler=_cmd_speech_status)
+
+    p_speech_download = speech_sub.add_parser(
+        "download",
+        parents=[common],
+        help="下载并校验本地语音模型（VAD / 说话人分离 / 本地 ASR）",
+    )
+    p_speech_download.add_argument(
+        "--preset",
+        choices=("firered-asr2-ctc", "sense-voice", "paraformer-zh", "qwen3-asr"),
+        default=None,
+        help="指定要下载的本地 ASR 档位（默认沿用 config.local_speech.asr_preset）",
+    )
+    p_speech_download.add_argument(
+        "--only",
+        default=None,
+        help="仅下载指定组件（逗号分隔，例如 vad,speaker,asr）",
+    )
+    p_speech_download.add_argument(
+        "--force",
+        action="store_true",
+        help="忽略本地已有模型，强制重新下载并覆盖",
+    )
+    p_speech_download.set_defaults(handler=_cmd_speech_download)
+
+    # voices
+    p_voices = subparsers.add_parser(
+        "voices",
+        parents=[common],
+        help="管理团队声纹花名册（列出、注册/追加样本、移除）",
+    )
+    voices_sub = p_voices.add_subparsers(dest="voices_command", required=True)
+
+    p_voices_list = voices_sub.add_parser(
+        "list",
+        parents=[common],
+        help="列出声纹花名册中所有已注册人名、样本数与更新时间",
+    )
+    p_voices_list.add_argument(
+        "--json",
+        action="store_true",
+        help="以 JSON 格式输出声纹列表",
+    )
+    p_voices_list.set_defaults(handler=_cmd_voices_list)
+
+    p_voices_enroll = voices_sub.add_parser(
+        "enroll",
+        parents=[common],
+        help="从音视频片段提取声纹并注册或追加到团队花名册",
+    )
+    p_voices_enroll.add_argument("name", help="参会人姓名")
+    p_voices_enroll.add_argument("audio_path", type=Path, help="源音频或视频文件路径")
+    p_voices_enroll.add_argument(
+        "--start",
+        default=None,
+        help="可选起始时间（支持秒数或 MM:SS / HH:MM:SS）",
+    )
+    p_voices_enroll.add_argument(
+        "--end",
+        default=None,
+        help="可选结束时间（支持秒数或 MM:SS / HH:MM:SS）",
+    )
+    p_voices_enroll.set_defaults(handler=_cmd_voices_enroll)
+
+    p_voices_remove = voices_sub.add_parser(
+        "remove",
+        parents=[common],
+        help="从声纹花名册移除指定人名及其样本文件",
+    )
+    p_voices_remove.add_argument("name", help="要移除的参会人姓名")
+    p_voices_remove.set_defaults(handler=_cmd_voices_remove)
+
     # record
     p_rec = subparsers.add_parser(
         "record",
@@ -466,7 +744,7 @@ def main(argv: list[str] | None = None) -> int:
     _configure_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
-    config = load_config(args.config)
+    config = load_config(getattr(args, "config", None))
     return int(args.handler(args, config))
 
 

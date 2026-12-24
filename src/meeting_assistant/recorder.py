@@ -34,9 +34,17 @@ from meeting_assistant.config import (
     AppConfig,
     get_gemini_api_key,
     redact_secret,
+    resolve_local_models_dir,
     resolve_minutes_delivery,
 )
 from meeting_assistant.frame_dedup import KeyframeDeduplicator
+from meeting_assistant.local_speech import (
+    find_best_split_point,
+    get_local_speech_runtime,
+    is_sherpa_available,
+    pcm_bytes_to_float32_16k,
+    resolve_model_artifact,
+)
 from meeting_assistant.minutes_generator import generate_minutes
 from meeting_assistant.timeline_merger import format_mmss
 from meeting_assistant.transcriber import (
@@ -245,6 +253,7 @@ class LiveRecordingSession:
         self._live_inflight: int = 0
         self._live_failed: int = 0
         self._live_next_index: int = 0
+        self._live_cursor_start: float = 0.0
         self._live_glossary_text: str = ""
         self._live_api_key: str = ""
         self._live_executor: ThreadPoolExecutor | None = None
@@ -386,9 +395,19 @@ class LiveRecordingSession:
                 c, i, f = self._live_completed, self._live_inflight, self._live_failed
             self._notify_live_progress(c, i, f)
 
+    def _is_live_vad_available(self) -> bool:
+        ls = self.config.local_speech
+        if not (ls.enabled and ls.vad_enabled):
+            return False
+        if not is_sherpa_available():
+            return False
+        models_dir = resolve_local_models_dir(self.config)
+        return resolve_model_artifact(models_dir, "silero_vad") is not None
+
     def _live_monitor_loop(self) -> None:
         chunk_dur = float(self.config.transcribe.chunk_duration_sec)
         chunk_overlap = float(self.config.transcribe.chunk_overlap_sec)
+        use_vad_split = self._is_live_vad_available()
         while not self._stop_event.wait(self._live_poll_interval_sec):
             if self._stop_event.is_set():
                 break
@@ -403,13 +422,63 @@ class LiveRecordingSession:
                 continue
 
             while not self._stop_event.is_set():
-                plan = compute_chunk_window(
-                    self._live_next_index,
-                    chunk_duration_sec=chunk_dur,
-                    chunk_overlap_sec=chunk_overlap,
-                )
-                if written < plan.end_sec + self._live_buffer_sec:
-                    break
+                if use_vad_split:
+                    start = float(self._live_cursor_start)
+                    target_end = start + chunk_dur
+                    if written < target_end + 15.0 + self._live_buffer_sec:
+                        break
+                    search_start = max(start, target_end - 20.0)
+                    search_end = target_end + 15.0
+                    actual_end = target_end
+                    try:
+                        probe_pcm, p_sr, p_ch = audio.read_remote_pcm_range(
+                            search_start, search_end
+                        )
+                        if probe_pcm and p_sr > 0 and p_ch > 0:
+                            probe_samples = pcm_bytes_to_float32_16k(
+                                probe_pcm,
+                                p_sr,
+                                p_ch,
+                                self.config.paths.ffmpeg_path,
+                            )
+                            rel_speech = get_local_speech_runtime().detect_speech(
+                                probe_samples,
+                                self.config,
+                                pad_sec=0.25,
+                                merge_gap_sec=0.8,
+                                max_segment_sec=25.0,
+                            )
+                            abs_speech = [
+                                (search_start + s, search_start + e) for s, e in rel_speech
+                            ]
+                            cand_end = find_best_split_point(
+                                abs_speech,
+                                target_end,
+                                search_before_sec=20.0,
+                                search_after_sec=15.0,
+                                total_duration=search_end,
+                            )
+                            actual_end = max(start + 1.0, min(cand_end, search_end))
+                    except Exception as exc:
+                        print(
+                            f"[record] 警告：实时窗口 #{self._live_next_index} Silero VAD 停顿检测失败，"
+                            f"回退至固定切点：{exc}",
+                            file=sys.stderr,
+                        )
+                        actual_end = target_end
+                    plan = ChunkPlan(
+                        index=self._live_next_index,
+                        start_sec=round(start, 2),
+                        end_sec=round(actual_end, 2),
+                    )
+                else:
+                    plan = compute_chunk_window(
+                        self._live_next_index,
+                        chunk_duration_sec=chunk_dur,
+                        chunk_overlap_sec=chunk_overlap,
+                    )
+                    if written < plan.end_sec + self._live_buffer_sec:
+                        break
 
                 try:
                     remote_pcm, r_sr, r_ch = audio.read_remote_pcm_range(
@@ -443,6 +512,10 @@ class LiveRecordingSession:
                     )
 
                 self._live_next_index += 1
+                if use_vad_split:
+                    self._live_cursor_start = round(
+                        max(plan.start_sec + 1.0, plan.end_sec - chunk_overlap), 2
+                    )
                 with self._live_lock:
                     self._live_inflight += 1
                     c, i, f = self._live_completed, self._live_inflight, self._live_failed
@@ -597,6 +670,7 @@ class LiveRecordingSession:
                 self._live_inflight = 0
                 self._live_failed = 0
                 self._live_next_index = 0
+                self._live_cursor_start = 0.0
                 self._live_futures = []
                 self._live_executor = None
                 self._live_monitor_thread = None
@@ -616,14 +690,25 @@ class LiveRecordingSession:
                 and callable(getattr(audio, "get_written_duration_sec", None))
                 and callable(getattr(audio, "read_remote_pcm_range", None))
             ):
-                try:
-                    api_key = get_gemini_api_key()
-                except Exception as exc:
-                    print(
-                        f"[record] 警告：跳过会议中实时预解析（{exc}），停录后再按配置处理。",
-                        file=sys.stderr,
-                    )
+                is_local_only_live = (
+                    self.config.local_speech.enabled
+                    and self.config.local_speech.asr_enabled
+                    and self.config.local_speech.asr_fusion_mode == "local_only"
+                )
+                live_ready = False
+                api_key = ""
+                if is_local_only_live:
+                    live_ready = True
                 else:
+                    try:
+                        api_key = get_gemini_api_key()
+                        live_ready = True
+                    except Exception as exc:
+                        print(
+                            f"[record] 警告：跳过会议中实时预解析（{exc}），停录后再按配置处理。",
+                            file=sys.stderr,
+                        )
+                if live_ready:
                     self._live_api_key = api_key
                     self._live_glossary_text = _load_glossary_text(self.config.paths.glossary_path)
                     self._live_executor = ThreadPoolExecutor(

@@ -271,20 +271,20 @@ def call_gemini_structured(
     model_name: str,
     thinking_level: str = "",
     prompt_text: str,
-    audio_path: Path,
+    audio_path: Path | None = None,
     frame_items: list[tuple[str, Path]],
     schema_cls: type[BaseModel],
     global_api_concurrency: int | None = None,
     genai_module: Any = None,
     sleep_fn: Callable[[float], None] | None = None,
 ) -> Any:
-    """调用 Gemini 多模态结构化接口：<=18MB 使用 inline bytes，超限自动回退 Files API 并删除云端文件。"""
+    """调用 Gemini 多模态结构化接口：<=18MB 使用 inline bytes，超限自动回退 Files API 并删除云端文件；audio_path=None 时仅发送图文。"""
     sdk = genai_module if genai_module is not None else genai
     sleeper = sleep_fn if sleep_fn is not None else time.sleep
 
-    audio_bytes = audio_path.read_bytes()
+    audio_bytes = audio_path.read_bytes() if audio_path is not None else None
     frame_bytes_list: list[tuple[str, Path, bytes]] = []
-    total_bytes = len(audio_bytes)
+    total_bytes = len(audio_bytes) if audio_bytes is not None else len(prompt_text.encode("utf-8"))
     for caption, fpath in frame_items:
         fbytes = fpath.read_bytes()
         total_bytes += len(fbytes)
@@ -314,17 +314,19 @@ def call_gemini_structured(
                 client = sdk.Client(api_key=api_key, http_options=http_options)
                 contents: list[Any] = [prompt_text]
                 if not use_files_api:
-                    contents.append(types.Part.from_bytes(data=audio_bytes, mime_type="audio/ogg"))
+                    if audio_bytes is not None:
+                        contents.append(types.Part.from_bytes(data=audio_bytes, mime_type="audio/ogg"))
                     for caption, _, fbytes in frame_bytes_list:
                         contents.append(caption)
                         contents.append(types.Part.from_bytes(data=fbytes, mime_type="image/webp"))
                 else:
-                    up_audio = client.files.upload(
-                        file=str(audio_path),
-                        config=types.UploadFileConfig(mime_type="audio/ogg"),
-                    )
-                    uploaded_files.append(up_audio)
-                    contents.append(up_audio)
+                    if audio_path is not None:
+                        up_audio = client.files.upload(
+                            file=str(audio_path),
+                            config=types.UploadFileConfig(mime_type="audio/ogg"),
+                        )
+                        uploaded_files.append(up_audio)
+                        contents.append(up_audio)
                     for caption, fpath, _ in frame_bytes_list:
                         up_img = client.files.upload(
                             file=str(fpath),
@@ -394,19 +396,15 @@ def call_openai_structured(
     model_name: str,
     thinking_level: str = "",
     prompt_text: str,
-    audio_path: Path,
+    audio_path: Path | None = None,
     frame_items: list[tuple[str, Path]],
     schema_cls: type[BaseModel],
     ffmpeg_path: Path | None = None,
     global_api_concurrency: int | None = None,
     sleep_fn: Callable[[float], None] | None = None,
 ) -> Any:
-    """调用 OpenAI 兼容 /chat/completions 多模态结构化接口（音频转 MP3 base64 + 图片 data URL）。"""
+    """调用 OpenAI 兼容 /chat/completions 多模态结构化接口（audio_path 非空时转 MP3 base64，None 时仅发送图文）。"""
     sleeper = sleep_fn if sleep_fn is not None else time.sleep
-    ffmpeg_exe = ffmpeg_path if ffmpeg_path is not None else Path("ffmpeg")
-
-    mp3_bytes = transcode_audio_to_mp3_bytes(audio_path, ffmpeg_exe)
-    audio_b64 = base64.b64encode(mp3_bytes).decode("ascii")
 
     compact_schema = json.dumps(
         schema_cls.model_json_schema(),
@@ -423,8 +421,14 @@ def call_openai_structured(
 
     content: list[dict[str, Any]] = [
         {"type": "text", "text": full_prompt},
-        {"type": "input_audio", "input_audio": {"data": audio_b64, "format": "mp3"}},
     ]
+    if audio_path is not None:
+        ffmpeg_exe = ffmpeg_path if ffmpeg_path is not None else Path("ffmpeg")
+        mp3_bytes = transcode_audio_to_mp3_bytes(audio_path, ffmpeg_exe)
+        audio_b64 = base64.b64encode(mp3_bytes).decode("ascii")
+        content.append(
+            {"type": "input_audio", "input_audio": {"data": audio_b64, "format": "mp3"}}
+        )
     for caption, fpath in frame_items:
         img_b64 = base64.b64encode(fpath.read_bytes()).decode("ascii")
         content.append({"type": "text", "text": caption})
@@ -519,7 +523,7 @@ def call_llm_structured(
     model_name: str,
     thinking_level: str,
     prompt_text: str,
-    audio_path: Path,
+    audio_path: Path | None = None,
     frame_items: list[tuple[str, Path]],
     schema_cls: type[BaseModel],
     ffmpeg_path: Path | None = None,

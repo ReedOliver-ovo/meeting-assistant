@@ -16,9 +16,19 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 LlmProtocol = Literal["gemini", "openai"]
 MinutesMode = Literal["auto", "local", "orca", "none"]
 PublishProvider = Literal["ssh", "local_only"]
+AsrFusionMode = Literal["hybrid", "local_asr_llm_vision", "local_only", "cloud_only"]
+LocalAsrPreset = Literal["firered-asr2-ctc", "sense-voice", "paraformer-zh", "qwen3-asr"]
+LocalSpeechProvider = Literal["cpu", "cuda"]
 VALID_THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high", "xhigh"})
 VALID_LLM_PROTOCOLS = frozenset({"gemini", "openai"})
 VALID_PUBLISH_PROVIDERS = frozenset({"ssh", "local_only"})
+VALID_ASR_FUSION_MODES = frozenset(
+    {"hybrid", "local_asr_llm_vision", "local_only", "cloud_only"}
+)
+VALID_LOCAL_ASR_PRESETS = frozenset(
+    {"firered-asr2-ctc", "sense-voice", "paraformer-zh", "qwen3-asr"}
+)
+VALID_LOCAL_SPEECH_PROVIDERS = frozenset({"cpu", "cuda"})
 _TRUE_BOOL_VALUES = frozenset({"true", "1", "yes", "on"})
 _FALSE_BOOL_VALUES = frozenset({"false", "0", "no", "off"})
 
@@ -85,6 +95,54 @@ def _normalize_publish_provider(value: Any, *, field_name: str = "publish.provid
             f"无效的 {field_name} 配置 {value!r}：仅支持 ssh 或 local_only。"
         )
     return raw
+
+
+def _normalize_asr_fusion_mode(
+    value: Any, *, field_name: str = "local_speech.asr_fusion_mode"
+) -> str:
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return "hybrid"
+    if raw not in VALID_ASR_FUSION_MODES:
+        raise ValueError(
+            f"无效的 {field_name} 配置 {value!r}：仅支持 hybrid | local_asr_llm_vision | local_only | cloud_only。"
+        )
+    return raw
+
+
+def _normalize_local_asr_preset(
+    value: Any, *, field_name: str = "local_speech.asr_preset"
+) -> str:
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return "firered-asr2-ctc"
+    if raw not in VALID_LOCAL_ASR_PRESETS:
+        raise ValueError(
+            f"无效的 {field_name} 配置 {value!r}：仅支持 firered-asr2-ctc | sense-voice | paraformer-zh | qwen3-asr。"
+        )
+    return raw
+
+
+def _normalize_local_speech_provider(
+    value: Any, *, field_name: str = "local_speech.provider"
+) -> str:
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return "cpu"
+    if raw not in VALID_LOCAL_SPEECH_PROVIDERS:
+        raise ValueError(
+            f"无效的 {field_name} 配置 {value!r}：仅支持 cpu 或 cuda。"
+        )
+    return raw
+
+
+def _normalize_optional_path(value: Any) -> Path | None:
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    return Path(raw).expanduser()
 
 
 def _parse_bool_env(value: str, *, field_name: str) -> bool:
@@ -287,6 +345,47 @@ class PublishConfig(BaseModel):
         return str(value or "").strip().rstrip("/")
 
 
+class LocalSpeechConfig(BaseModel):
+    enabled: bool = False
+    vad_enabled: bool = True
+    speaker_enabled: bool = True
+    asr_enabled: bool = True
+    asr_fusion_mode: AsrFusionMode = "hybrid"
+    asr_preset: LocalAsrPreset = "firered-asr2-ctc"
+    provider: LocalSpeechProvider = "cpu"
+    num_threads: int = Field(default=4, ge=1, le=32)
+    idle_unload_sec: int = Field(default=300, ge=0)
+    vad_threshold: float = Field(default=0.5, gt=0.0, lt=1.0)
+    vad_min_silence_sec: float = Field(default=0.4, gt=0.0)
+    vad_min_speech_sec: float = Field(default=0.25, gt=0.0)
+    speaker_cluster_threshold: float = Field(default=0.55, gt=0.0, lt=1.0)
+    voiceprint_threshold: float = Field(default=0.58, gt=0.0, lt=1.0)
+    voiceprint_min_margin: float = Field(default=0.05, ge=0.0, lt=1.0)
+    offline_fallback: bool = True
+    models_dir: Path | None = None
+    voices_dir: Path | None = None
+
+    @field_validator("asr_fusion_mode", mode="before")
+    @classmethod
+    def _validate_asr_fusion_mode(cls, value: Any) -> str:
+        return _normalize_asr_fusion_mode(value, field_name="local_speech.asr_fusion_mode")
+
+    @field_validator("asr_preset", mode="before")
+    @classmethod
+    def _validate_asr_preset(cls, value: Any) -> str:
+        return _normalize_local_asr_preset(value, field_name="local_speech.asr_preset")
+
+    @field_validator("provider", mode="before")
+    @classmethod
+    def _validate_provider(cls, value: Any) -> str:
+        return _normalize_local_speech_provider(value, field_name="local_speech.provider")
+
+    @field_validator("models_dir", "voices_dir", mode="before")
+    @classmethod
+    def _validate_optional_dirs(cls, value: Any) -> Path | None:
+        return _normalize_optional_path(value)
+
+
 class AppConfig(BaseModel):
     paths: PathsConfig = Field(default_factory=PathsConfig)
     capture: CaptureConfig = Field(default_factory=CaptureConfig)
@@ -295,6 +394,7 @@ class AppConfig(BaseModel):
     minutes: MinutesConfig = Field(default_factory=MinutesConfig)
     orca: OrcaConfig = Field(default_factory=OrcaConfig)
     publish: PublishConfig = Field(default_factory=PublishConfig)
+    local_speech: LocalSpeechConfig = Field(default_factory=LocalSpeechConfig)
     config_file: Path | None = Field(default=None, exclude=True)
 
 
@@ -334,6 +434,20 @@ def resolve_minutes_thinking_level(config: AppConfig) -> str:
         config.minutes.minutes_thinking_level.strip()
         or config.transcribe.transcribe_thinking_level.strip()
     )
+
+
+def resolve_local_models_dir(config: AppConfig) -> Path:
+    """解析本地语音模型存储目录（未显式设置时默认落盘在 records_root/_config/models）。"""
+    if config.local_speech.models_dir is not None:
+        return config.local_speech.models_dir
+    return config.paths.records_root / "_config" / "models"
+
+
+def resolve_local_voices_dir(config: AppConfig) -> Path:
+    """解析团队声纹花名册存储目录（未显式设置时默认落盘在 records_root/_config/voices）。"""
+    if config.local_speech.voices_dir is not None:
+        return config.local_speech.voices_dir
+    return config.paths.records_root / "_config" / "voices"
 
 
 def resolve_config_path(config_path: Path | str | None = None) -> Path:
@@ -453,6 +567,52 @@ def _apply_env_overrides(cfg: AppConfig) -> AppConfig:
         cfg.publish.include_mark_frames = _parse_bool_env(
             publish_include_marks, field_name="PUBLISH_INCLUDE_MARK_FRAMES"
         )
+
+    ls_enabled = os.environ.get("LOCAL_SPEECH_ENABLED", "").strip()
+    if ls_enabled:
+        cfg.local_speech.enabled = _parse_bool_env(
+            ls_enabled, field_name="LOCAL_SPEECH_ENABLED"
+        )
+
+    ls_fusion_mode = os.environ.get("LOCAL_SPEECH_ASR_FUSION_MODE", "").strip()
+    if ls_fusion_mode:
+        cfg.local_speech.asr_fusion_mode = _normalize_asr_fusion_mode(
+            ls_fusion_mode, field_name="LOCAL_SPEECH_ASR_FUSION_MODE"
+        )  # type: ignore[assignment]
+
+    ls_preset = os.environ.get("LOCAL_SPEECH_ASR_PRESET", "").strip()
+    if ls_preset:
+        cfg.local_speech.asr_preset = _normalize_local_asr_preset(
+            ls_preset, field_name="LOCAL_SPEECH_ASR_PRESET"
+        )  # type: ignore[assignment]
+
+    ls_provider = os.environ.get("LOCAL_SPEECH_PROVIDER", "").strip()
+    if ls_provider:
+        cfg.local_speech.provider = _normalize_local_speech_provider(
+            ls_provider, field_name="LOCAL_SPEECH_PROVIDER"
+        )  # type: ignore[assignment]
+
+    ls_threads = os.environ.get("LOCAL_SPEECH_NUM_THREADS", "").strip()
+    if ls_threads:
+        try:
+            parsed_threads = int(ls_threads)
+        except ValueError as exc:
+            raise ValueError(
+                f"无效的 LOCAL_SPEECH_NUM_THREADS 配置 {ls_threads!r}：必须为 1~32 之间的整数。"
+            ) from exc
+        if parsed_threads < 1 or parsed_threads > 32:
+            raise ValueError(
+                f"无效的 LOCAL_SPEECH_NUM_THREADS 配置 {ls_threads!r}：必须为 1~32 之间的整数。"
+            )
+        cfg.local_speech.num_threads = parsed_threads
+
+    ls_models_dir = os.environ.get("LOCAL_SPEECH_MODELS_DIR", "").strip()
+    if ls_models_dir:
+        cfg.local_speech.models_dir = Path(ls_models_dir).expanduser()
+
+    ls_voices_dir = os.environ.get("LOCAL_SPEECH_VOICES_DIR", "").strip()
+    if ls_voices_dir:
+        cfg.local_speech.voices_dir = Path(ls_voices_dir).expanduser()
 
     return cfg
 

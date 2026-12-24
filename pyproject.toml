@@ -17,6 +17,9 @@ dependencies = [
     "markdown>=3.7",
 ]
 
+[project.optional-dependencies]
+local-speech = ["sherpa-onnx>=2.0.0"]
+
 [project.scripts]
 meeting-assistant = "meeting_assistant.cli:main"
 

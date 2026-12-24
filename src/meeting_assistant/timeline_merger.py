@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Literal
@@ -147,11 +148,124 @@ def _dedupe_preserve_order(items: list[str]) -> list[str]:
     return result
 
 
+def _apply_cross_chunk_speakers(
+    remote_utterances: list[AbsoluteUtterance],
+    speaker_windows: list[Any],
+    *,
+    cluster_threshold: float = 0.55,
+) -> None:
+    """基于跨片声纹聚类与时间重叠对齐统一远端说话人标签，并跨片传播画面人名线索。"""
+    if not remote_utterances or not speaker_windows:
+        return
+
+    from meeting_assistant.local_speech.speaker import (
+        _GENERIC_NAME_HINTS,
+        cluster_cross_chunk_speakers,
+        propagate_screen_name_hints,
+    )
+
+    global_map = cluster_cross_chunk_speakers(
+        speaker_windows,
+        cluster_threshold=cluster_threshold,
+    )
+    win_by_chunk: dict[int, Any] = {int(win.chunk_index): win for win in speaker_windows}
+    roster_confirmed_names: set[str] = set()
+    for win in speaker_windows:
+        for prof in getattr(win, "profiles", ()):
+            m_name = str(getattr(prof, "matched_name", "") or "").strip()
+            if m_name:
+                roster_confirmed_names.add(m_name)
+
+    for utt in remote_utterances:
+        if utt.source != "remote":
+            continue
+
+        direct_key = (utt.chunk_index, utt.speaker)
+        if direct_key in global_map:
+            utt.speaker = global_map[direct_key]
+        else:
+            win = win_by_chunk.get(utt.chunk_index)
+            segments = getattr(win, "segments", None) if win is not None else None
+            if win is not None and segments:
+                win_start = float(win.start_sec)
+                rel_s = utt.abs_start_sec - win_start
+                rel_e = utt.abs_end_sec - win_start
+                best_overlap = 0.0
+                best_seg: Any = None
+                for seg in segments:
+                    overlap = min(rel_e, float(seg.rel_end_sec)) - max(rel_s, float(seg.rel_start_sec))
+                    if overlap > best_overlap:
+                        best_overlap = overlap
+                        best_seg = seg
+                if best_seg is not None and best_overlap >= 0.2:
+                    aligned_key = (utt.chunk_index, str(best_seg.local_speaker))
+                    if aligned_key in global_map:
+                        utt.speaker = global_map[aligned_key]
+                    else:
+                        fallback_name = str(getattr(best_seg, "matched_name", "") or "").strip()
+                        if fallback_name:
+                            utt.speaker = fallback_name
+
+        if utt.speaker_name_hint and utt.speaker_name_hint.strip() == utt.speaker.strip():
+            utt.speaker_name_hint = ""
+
+    remote_pairs = [
+        (u.speaker, u.speaker_name_hint)
+        for u in remote_utterances
+        if u.source == "remote"
+    ]
+    propagated = propagate_screen_name_hints(remote_pairs)
+
+    # 统计每个全局声纹簇的有效真名票数；仅当主导真名出现次数 >= 2 且占比 >= 0.7 时，
+    # 才允许覆盖纠偏簇内零星误标（如对话中提及他人姓名被误填到 speaker_name_hint）
+    hint_votes: dict[str, Counter[str]] = {}
+    for global_label, raw_hint in remote_pairs:
+        label = str(global_label or "").strip()
+        hint = str(raw_hint or "").strip()
+        if not label or not hint or hint.lower() in _GENERIC_NAME_HINTS:
+            continue
+        if label not in hint_votes:
+            hint_votes[label] = Counter()
+        hint_votes[label][hint] += 1
+
+    high_confidence_hints: dict[str, str] = {}
+    for label, top_name in propagated.items():
+        clean_name = top_name.strip()
+        if not clean_name:
+            continue
+        counter = hint_votes.get(label)
+        if not counter:
+            continue
+        top_count = counter[clean_name]
+        total = sum(counter.values())
+        if top_count >= 2 and total > 0 and (top_count * 10 >= total * 7):
+            high_confidence_hints[label] = clean_name
+
+    for utt in remote_utterances:
+        if utt.source != "remote":
+            continue
+        if utt.speaker in roster_confirmed_names:
+            if utt.speaker_name_hint.strip() == utt.speaker.strip():
+                utt.speaker_name_hint = ""
+            continue
+        dominant = high_confidence_hints.get(utt.speaker, "").strip()
+        if dominant and dominant != utt.speaker.strip():
+            utt.speaker_name_hint = dominant
+        elif not utt.speaker_name_hint:
+            hint = propagated.get(utt.speaker, "").strip()
+            if hint and hint != utt.speaker.strip():
+                utt.speaker_name_hint = hint
+        elif utt.speaker_name_hint.strip() == utt.speaker.strip():
+            utt.speaker_name_hint = ""
+
+
 def merge_chunks(
     chunk_results: list[ChunkResult],
     *,
     meta: MeetingMeta | None = None,
     mic_utterances: list[AbsoluteUtterance] | None = None,
+    speaker_windows: list[Any] | None = None,
+    speaker_cluster_threshold: float = 0.55,
 ) -> MergedTimeline:
     """将多切片转写结果换算为绝对时间、在相邻重叠区去重并归并画面事实与麦克风发言。"""
     sorted_chunks = sorted(chunk_results, key=lambda c: (c.chunk_index, c.start_sec))
@@ -216,6 +330,14 @@ def merge_chunks(
 
         prev_chunk_end = chunk.end_sec
         prev_chunk_index = chunk.chunk_index
+
+    # 跨片声纹全局统一与画面人名传播（仅作用于远端发言，麦克风 [我] 永远不受影响）
+    if speaker_windows:
+        _apply_cross_chunk_speakers(
+            merged_remote,
+            speaker_windows,
+            cluster_threshold=speaker_cluster_threshold,
+        )
 
     # 合并麦克风 [我] 分段
     all_utterances = list(merged_remote)
@@ -362,7 +484,11 @@ def render_timeline_markdown(
         elif kind == "utterance":
             ts = f"{format_mmss(payload.abs_start_sec)}-{format_mmss(payload.abs_end_sec)}"
             speaker_label = payload.speaker
-            if payload.speaker_name_hint and payload.speaker != "[我]":
+            if (
+                payload.speaker_name_hint
+                and payload.speaker != "[我]"
+                and payload.speaker_name_hint.strip() != payload.speaker.strip()
+            ):
                 speaker_label = f"{payload.speaker}（疑似：{payload.speaker_name_hint}）"
             lines.append(f"- **[{ts}] {speaker_label}**：{payload.text}")
 
@@ -376,9 +502,17 @@ def merge_and_write_timeline(
     chunk_results: list[ChunkResult],
     *,
     mic_utterances: list[AbsoluteUtterance] | None = None,
+    speaker_windows: list[Any] | None = None,
+    speaker_cluster_threshold: float = 0.55,
 ) -> tuple[MergedTimeline, Path]:
     """执行归并并将结果原子写入 <bundle>/timeline.md。"""
-    merged = merge_chunks(chunk_results, meta=meta, mic_utterances=mic_utterances)
+    merged = merge_chunks(
+        chunk_results,
+        meta=meta,
+        mic_utterances=mic_utterances,
+        speaker_windows=speaker_windows,
+        speaker_cluster_threshold=speaker_cluster_threshold,
+    )
     markdown = render_timeline_markdown(meta, merged, chunk_count=len(chunk_results))
     out_path = bundle.write_timeline(markdown)
     return merged, out_path

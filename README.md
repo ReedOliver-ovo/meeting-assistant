@@ -159,6 +159,72 @@ MAX_CONCURRENT_MEETINGS=3
 
 左键单击托盘图标（或右键首项“显示 / 隐藏操作条”）可切换操作条显隐。托盘右键菜单与展开面板同步：默认勾选“双轨耳机模式”，同时录 WASAPI 默认播放回环与本地麦克风独立音轨；改用电脑外放开会时，开录前切换为“仅远端”模式，避免麦克风收进音箱回声。退出时如果仍在录制，程序会先停录并保存数据包，不丢失已有录音。
 
+## 本地语音增强（可选：VAD + 声纹认人 + 本地中文 ASR）
+
+默认配置下工具仅走云端多模态接口，不强制安装本地推理依赖。如需在转写阶段减少静音切片、解决跨切片说话人编号漂移、按声纹自动识别熟人姓名，或用本地中文 ASR 草稿与云端互校、离线兜底，可按需启用基于 `sherpa-onnx` 的本地语音增强模块。
+
+未开启 `local_speech.enabled`、未安装 `sherpa-onnx` 或本地模型未下载时，程序会自动回退到原有的纯云端转写与 `ffmpeg silencedetect` 流程；托盘常驻进程启动时也不会预加载任何本地模型，只在执行转写时按需加载，并在空闲超时后自动释放内存（默认 `idle_unload_sec = 300`）。
+
+### 1. 安装可选依赖与下载模型
+
+```powershell
+# 安装 sherpa-onnx 可选依赖
+.venv\Scripts\pip install -e ".[local-speech]"
+
+# 查看依赖安装状态、当前配置与模型就绪情况
+.venv\Scripts\meeting-assistant.exe speech status
+
+# 下载默认全套模型（Silero VAD + Pyannote/CAM++ 说话人模型 + FireRedASR2-CTC 中文 ASR）
+.venv\Scripts\meeting-assistant.exe speech download
+
+# 按需指定轻量模型或仅下载部分组件（vad / speaker / asr）
+.venv\Scripts\meeting-assistant.exe speech download --preset sense-voice
+.venv\Scripts\meeting-assistant.exe speech download --only vad,speaker
+```
+
+下载后的模型默认存放在 `.\records\_config\models`，并在 `config.toml` 的 `[local_speech]` 中将 `enabled = true`（或在 `.env` 中设置 `LOCAL_SPEECH_ENABLED=true`）即可启用。
+
+### 2. 团队声纹花名册管理
+
+注册 5~15 秒清晰人声后，系统会在说话人分离阶段用 CAM++ 声纹自动匹配真名；同一人可多次追加样本以取均值提升稳定性。未录入花名册的发言人仍会通过跨切片声纹聚类统一编号（`发言人 1`、`发言人 2`……），并在画面出现姓名提示时自动跨片传播。
+
+```powershell
+# 从已有录音或视频截取片段注册声纹（时间支持秒数或 MM:SS / HH:MM:SS）
+.venv\Scripts\meeting-assistant.exe voices enroll "张三" ".\records\<会议目录>\audio_remote.opus" --start 01:12 --end 01:25
+
+# 查看已注册人员、样本数与更新时间
+.venv\Scripts\meeting-assistant.exe voices list
+
+# 移除指定人员的声纹与样本文件
+.venv\Scripts\meeting-assistant.exe voices remove "张三"
+```
+
+声纹索引与样本默认保存在 `.\records\_config\voices`。
+
+### 3. 四档融合模式对比
+
+在 `[local_speech]` 的 `asr_fusion_mode` 中配置默认模式，也可在命令行通过 `transcribe --fusion-mode <模式>` 临时覆写，方便对同一场历史会议做效果对比：
+
+| 模式 | 本地推理内容 | 云端输入内容 | 适用场景 |
+| --- | --- | --- | --- |
+| `hybrid`（默认） | VAD + 声纹分离 + 本地中文 ASR 草稿 | 原音频 + 关键帧 + 本地中文草稿 + 声纹提示 | 中文准确率、英文技术词与画面互校兼顾，综合质量最高 |
+| `local_asr_llm_vision` | VAD + 声纹分离 + 本地中文 ASR 草稿 | 仅文本草稿 + 关键帧（不上传音频） | 节省音频 Token 与带宽，仍保留屏幕代码/PPT 视觉纠错与 `screen_facts` |
+| `local_only` | VAD + 声纹分离 + 本地中文 ASR | 无（零云端请求、无需配置 API Key） | 内网断网、隐私敏感或零 API 成本的纯本地转写 |
+| `cloud_only` | 跳过本地 ASR（VAD 与声纹仍可按配置生效） | 原音频 + 关键帧 | 沿用原有纯云端转写链路 |
+
+在 `hybrid` 与 `local_asr_llm_vision` 模式下默认开启 `offline_fallback = true`：若某切片云端请求超时或断网失败，会自动降级采用该窗的本地 ASR 结果落盘，不中断整场会议转写。
+
+### 4. 四档本地中文 ASR 模型对比
+
+可通过 `[local_speech].asr_preset` 或 `LOCAL_SPEECH_ASR_PRESET` 切换模型档位（均为 int8 量化，默认 4 线程 CPU 推理）：
+
+| 档位（`asr_preset`） | 特点 | 适用场景 |
+| --- | --- | --- |
+| `firered-asr2-ctc`（默认） | 中英混合识别准确度高，会议口语与技术词表现均衡 | 推荐作为日常中文技术会议默认档位 |
+| `sense-voice` | 体积轻量、推理速度快，支持中英粤日韩多语种与内置逆文本正则（ITN） | 轻量 CPU 机器、追求更快出稿速度 |
+| `paraformer-zh` | 经典中文非自回归模型，普通话长句流畅稳定 | 以纯中文为主的常规会议 |
+| `qwen3-asr` | 0.6B 参数模型，自动读取 `glossary.md` 注入专有术语热词 | 专有业务词、英文缩写密集且算力充裕的环境 |
+
 ## 可选增强：接入 Orca Bot 自动推送与对话修订
 
 如果只需“散会后在本地自动产出 `minutes.md`”，可以跳过本节，直接查看 `.\records\<会议目录>\minutes.md`。
@@ -249,8 +315,9 @@ location /m/ {
 # 导入过往 MP4 录屏，自动转写并在本地直接生成 minutes.md（--title 可省略）
 .venv\Scripts\meeting-assistant.exe import-video ".\recordings\<文件名>.mp4" --title "技术评审" --transcribe --minutes
 
-# 对已有会议目录执行转写并本地生成纪要（加 --force 忽略缓存全量重跑）
+# 对已有会议目录执行转写并本地生成纪要（加 --force 忽略缓存；可用 --fusion-mode 临时切换融合模式）
 .venv\Scripts\meeting-assistant.exe transcribe ".\records\<会议目录>" --minutes
+.venv\Scripts\meeting-assistant.exe transcribe ".\records\<会议目录>" --fusion-mode local_only --force
 
 # 对已完成转写的会议目录单独生成或重生成 minutes.md（加 --force 覆盖，加 --publish 同步发布）
 .venv\Scripts\meeting-assistant.exe minutes ".\records\<会议目录>"
@@ -292,6 +359,13 @@ location /m/ {
 .venv\Scripts\meeting-assistant.exe render-html ".\records\<会议目录>"
 .venv\Scripts\meeting-assistant.exe publish ".\records\<会议目录>" --json
 .venv\Scripts\meeting-assistant.exe unpublish ".\records\<会议目录>"
+
+# 本地语音模型状态查看、下载与团队声纹花名册管理
+.venv\Scripts\meeting-assistant.exe speech status
+.venv\Scripts\meeting-assistant.exe speech download
+.venv\Scripts\meeting-assistant.exe voices list
+.venv\Scripts\meeting-assistant.exe voices enroll "张三" ".\records\<会议目录>\audio_remote.opus" --start 01:12 --end 01:25
+.venv\Scripts\meeting-assistant.exe voices remove "张三"
 ```
 
 ## 常见问题、配置与单测
@@ -304,7 +378,7 @@ location /m/ {
 
 ### 配置文件与单元测试
 
-- `config.toml`：管理目录路径（`[paths]`）、录音抽帧与热键（`[capture]`）、默认模型协议与网关（`[llm]`）、转写切片与并发参数（`[transcribe]`）、本地纪要交付与关键帧上限（`[minutes]`）、可选 Orca 配置（`[orca]`）及在线 HTML 发布配置（`[publish]`）。完整注释见 [`config.example.toml`](config.example.toml)。
+- `config.toml`：管理目录路径（`[paths]`）、录音抽帧与热键（`[capture]`）、默认模型协议与网关（`[llm]`）、转写切片与并发参数（`[transcribe]`）、本地纪要交付与关键帧上限（`[minutes]`）、可选 Orca 配置（`[orca]`）、在线 HTML 发布配置（`[publish]`）及可选本地语音引擎配置（`[local_speech]`）。完整注释见 [`config.example.toml`](config.example.toml)。
 - `.env`：存放 API 密钥与常用模型覆写项，完整说明见 [`.env.example`](.env.example)。
 
 运行单元测试：

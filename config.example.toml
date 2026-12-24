@@ -83,3 +83,41 @@ mark_image_max_width = 1280
 mark_image_quality = 80
 # 单份纪要最多内联的打标帧数量（0~32）
 max_mark_frames = 12
+
+[local_speech]
+# 可选：是否启用基于 sherpa-onnx 的本地语音引擎（默认关闭；需先安装可选依赖 .[local-speech] 并下载模型）
+enabled = false
+# 方案 A：是否启用 Silero VAD 静音切分与无声段过滤
+vad_enabled = true
+# 方案 B：是否启用 Pyannote + CAM++ 说话人分离、声纹匹配与跨片聚类
+speaker_enabled = true
+# 方案 C：是否启用本地离线 ASR 转写
+asr_enabled = true
+# 本地 ASR 与云端多模态融合模式：hybrid | local_asr_llm_vision | local_only | cloud_only
+asr_fusion_mode = "hybrid"
+# 本地 ASR 模型档位：firered-asr2-ctc（默认，中英混合高准确）| sense-voice | paraformer-zh | qwen3-asr
+asr_preset = "firered-asr2-ctc"
+# 推理后端：cpu（默认）或 cuda
+provider = "cpu"
+# ONNX CPU 推理线程上限（1~32，建议设为物理核心数的一半以兼顾系统流畅度）
+num_threads = 4
+# 空闲超时自动卸载内存模型秒数（0 表示常驻不自动卸载）
+idle_unload_sec = 300
+# Silero VAD 语音触发阈值（0~1，越高越严格）
+vad_threshold = 0.5
+# Silero VAD 判定静音结束的最短停顿秒数
+vad_min_silence_sec = 0.4
+# Silero VAD 保留的最短有效语音段秒数
+vad_min_speech_sec = 0.25
+# 说话人聚类最大允许余弦距离阈值（0~1，默认 0.55 对应最小余弦相似度 0.45）
+speaker_cluster_threshold = 0.55
+# 团队声纹花名册命中余弦相似度阈值（0~1）
+voiceprint_threshold = 0.58
+# 声纹匹配第一名与第二名的最小余弦分差（防止相近声线误判）
+voiceprint_min_margin = 0.05
+# 云端接口不可用或超时时是否自动降级到本地离线转写
+offline_fallback = true
+# 可选：自定义本地语音模型目录（留空默认使用 <records_root>/_config/models）
+# models_dir = ""
+# 可选：自定义团队声纹花名册目录（留空默认使用 <records_root>/_config/voices）
+# voices_dir = ""
