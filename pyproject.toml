@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "meeting-assistant"
-version = "0.1.0"
-description = "会议纪要系统：音视频采集、历史 MP4 导入、Gemini 多模态切片转写与时间轴归并"
+version = "1.0.0"
+description = "Windows 会议助手：双轨录音与画面关键帧采集、多模态混合转写、本地声纹认人、本地直出纪要与单页 HTML 分享"
 requires-python = ">=3.12"
 dependencies = [
     "google-genai>=1.0.0",
