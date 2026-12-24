@@ -16,7 +16,10 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal
+
+if TYPE_CHECKING:
+    from meeting_assistant.voice_studio import VoiceStudioServer
 
 import pystray
 from PIL import Image, ImageDraw
@@ -771,7 +774,9 @@ class MeetingTrayApp:
         self._stats_label: tk.Label | None = None
         self._bg_status_label: tk.Label | None = None
         self._btn_open_records: tk.Button | None = None
+        self._btn_voice_studio: tk.Button | None = None
         self._btn_quit: tk.Button | None = None
+        self._voice_studio: VoiceStudioServer | None = None
 
         self._drag_offset: tuple[int, int] = (0, 0)
         self._drag_start_pos: tuple[int, int] = (0, 0)
@@ -1185,6 +1190,14 @@ class MeetingTrayApp:
         )
         btn_open_records.pack(side=tk.LEFT)
 
+        btn_voice_studio = tk.Button(
+            row_tools,
+            text="🎙 声纹库",
+            command=lambda: self._enqueue("open_voice_studio"),
+            **base_btn,
+        )
+        btn_voice_studio.pack(side=tk.LEFT, padx=(6, 0))
+
         btn_quit = tk.Button(
             row_tools,
             text="✕ 退出",
@@ -1250,6 +1263,7 @@ class MeetingTrayApp:
         self._stats_label = stats_label
         self._bg_status_label = bg_status_label
         self._btn_open_records = btn_open_records
+        self._btn_voice_studio = btn_voice_studio
         self._btn_quit = btn_quit
 
         self._set_title_placeholder()
@@ -1487,6 +1501,10 @@ class MeetingTrayApp:
             pystray.MenuItem(
                 "打开会议记录目录",
                 lambda icon, item: self._enqueue("open_records"),
+            ),
+            pystray.MenuItem(
+                "团队声纹标注工作台...",
+                lambda icon, item: self._enqueue("open_voice_studio"),
             ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
@@ -2294,6 +2312,21 @@ class MeetingTrayApp:
             target.mkdir(parents=True, exist_ok=True)
             if hasattr(os, "startfile"):
                 os.startfile(str(target))
+        elif event_name == "open_voice_studio":
+            try:
+                if self._voice_studio is None or not self._voice_studio.is_running:
+                    from meeting_assistant.voice_studio import VoiceStudioServer
+
+                    self._voice_studio = VoiceStudioServer(self.config, port=0)
+                    url = self._voice_studio.start()
+                    print(f"[tray] 已启动团队声纹标注工作台：{url}")
+                self._voice_studio.open_browser()
+            except Exception as exc:
+                safe_err = redact_secret(str(exc))
+                print(f"[tray] 启动声纹标注工作台失败：{safe_err}", file=sys.stderr)
+                self._set_banner("error", "声纹工作台启动失败", duration_sec=4.0)
+                self._refresh_tray_visual()
+                self._render_overlay()
         elif event_name == "live_progress":
             if self._state not in ("recording", "paused") or not isinstance(payload, tuple):
                 return
@@ -2384,6 +2417,13 @@ class MeetingTrayApp:
         if self._shutting_down:
             return
         self._shutting_down = True
+
+        if self._voice_studio is not None:
+            try:
+                self._voice_studio.stop()
+            except Exception:
+                pass
+            self._voice_studio = None
 
         if self._highlight_overlay is not None:
             self._highlight_overlay.clear()

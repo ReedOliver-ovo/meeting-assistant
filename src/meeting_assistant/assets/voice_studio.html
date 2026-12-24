@@ -1,0 +1,3101 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('voice-studio-color-scheme');
+        if (saved === 'light' || saved === 'dark') {
+          var m = document.querySelector('meta[name="color-scheme"]');
+          if (m) m.setAttribute('content', saved);
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <title>团队声纹标注工作台 · Meeting Assistant</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234F46E5'/%3E%3Crect x='13' y='6' width='6' height='12' rx='3' fill='%23fff'/%3E%3Cpath d='M9 15a7 7 0 0 0 14 0M16 22v4M12 26h8' stroke='%23fff' stroke-width='2.2' stroke-linecap='round' fill='none'/%3E%3C/svg%3E">
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: light-dark(#FAF9F6, #141416);
+      --surface: light-dark(#FFFFFF, #1C1C1F);
+      --surface-subtle: light-dark(#F4F2EC, #232328);
+      --surface-hover: light-dark(#ECE9E0, #2B2B32);
+      --ink: light-dark(#1C1917, #F2F2F5);
+      --ink-2: light-dark(#44403C, #C2C2CC);
+      --ink-muted: light-dark(#78716C, #8E8E9B);
+      --border: light-dark(#E7E5E0, #2E2E34);
+      --border-strong: light-dark(#D6D3CB, #40404A);
+      --primary: light-dark(#4F46E5, #818CF8);
+      --primary-hover: light-dark(#4338CA, #6366F1);
+      --primary-soft: light-dark(#EEF2FF, rgba(129, 140, 248, 0.16));
+      --primary-ink: light-dark(#3730A3, #C7D2FE);
+      --success: light-dark(#15803D, #4ADE80);
+      --success-soft: light-dark(#ECFDF5, rgba(74, 222, 128, 0.14));
+      --warn: light-dark(#B45309, #FBBF24);
+      --warn-soft: light-dark(#FFFBEB, rgba(251, 191, 36, 0.14));
+      --danger: light-dark(#B91C1C, #F87171);
+      --danger-soft: light-dark(#FEF2F2, rgba(248, 113, 113, 0.14));
+      --shadow-sm: light-dark(0 1px 2px rgba(28, 25, 23, 0.05), 0 1px 2px rgba(0, 0, 0, 0.35));
+      --shadow-md: light-dark(0 8px 24px rgba(28, 25, 23, 0.06), 0 10px 28px rgba(0, 0, 0, 0.45));
+      --radius: 12px;
+      --radius-sm: 8px;
+      --font-sans: "PingFang SC", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
+      --font-mono: "Cascadia Mono", "Consolas", "SFMono-Regular", ui-monospace, monospace;
+    }
+
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) {
+      color-scheme: dark;
+    }
+
+    :root:has(> head > meta[name="color-scheme"][content="light"]) {
+      color-scheme: light;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Top Bar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 12px 20px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      box-shadow: var(--shadow-sm);
+    }
+
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--primary);
+      display: inline-block;
+    }
+
+    .badges {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      color: var(--ink-2);
+    }
+
+    .badge.ok {
+      background: var(--success-soft);
+      color: var(--success);
+      border-color: transparent;
+    }
+
+    .badge.warn {
+      background: var(--warn-soft);
+      color: var(--warn);
+      border-color: transparent;
+    }
+
+    .badge.danger {
+      background: var(--danger-soft);
+      color: var(--danger);
+      border-color: transparent;
+    }
+
+    .badge.primary {
+      background: var(--primary-soft);
+      color: var(--primary-ink);
+      border-color: transparent;
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    select, input[type="text"], input[type="search"] {
+      height: 34px;
+      padding: 0 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--ink);
+      font-family: inherit;
+      font-size: 13px;
+      outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    select:focus, input[type="text"]:focus, input[type="search"]:focus {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px var(--primary-soft);
+    }
+
+    #meeting-select {
+      min-width: 220px;
+      max-width: 340px;
+    }
+
+    button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 34px;
+      padding: 0 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--ink);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    }
+
+    button:hover:not(:disabled) {
+      background: var(--surface-hover);
+    }
+
+    button:disabled {
+      opacity: 0.48;
+      cursor: not-allowed;
+    }
+
+    button.btn-primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #FFFFFF;
+    }
+
+    button.btn-primary:hover:not(:disabled) {
+      background: var(--primary-hover);
+      border-color: var(--primary-hover);
+    }
+
+    button.btn-soft {
+      background: var(--primary-soft);
+      border-color: transparent;
+      color: var(--primary-ink);
+    }
+
+    button.btn-soft:hover:not(:disabled) {
+      filter: brightness(0.96);
+    }
+
+    button.btn-danger-ghost {
+      background: transparent;
+      border-color: transparent;
+      color: var(--danger);
+      height: 28px;
+      padding: 0 8px;
+      font-size: 12px;
+    }
+
+    button.btn-danger-ghost:hover:not(:disabled) {
+      background: var(--danger-soft);
+    }
+
+    button.btn-danger {
+      background: var(--danger);
+      border-color: var(--danger);
+      color: #FFFFFF;
+    }
+
+    button.btn-sm {
+      height: 28px;
+      padding: 0 9px;
+      font-size: 12px;
+    }
+
+    button.btn-active {
+      background: var(--primary-soft);
+      border-color: var(--primary);
+      color: var(--primary-ink);
+    }
+
+    /* Toast */
+    .toast-bar {
+      position: fixed;
+      top: 68px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 50;
+      max-width: min(560px, calc(100vw - 32px));
+      padding: 9px 16px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      box-shadow: var(--shadow-md);
+      font-size: 13px;
+      font-weight: 500;
+      display: none;
+    }
+
+    .toast-bar.visible {
+      display: block;
+    }
+
+    .toast-bar.ok {
+      border-color: var(--success);
+      color: var(--success);
+    }
+
+    .toast-bar.warn {
+      border-color: var(--warn);
+      color: var(--warn);
+    }
+
+    .toast-bar.error {
+      border-color: var(--danger);
+      color: var(--danger);
+    }
+
+    /* Layout */
+    .layout {
+      max-width: 1520px;
+      margin: 0 auto;
+      padding: 18px 20px 36px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 360px;
+      gap: 18px;
+      align-items: start;
+    }
+
+    @media (max-width: 1080px) {
+      .layout {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+
+    .main-col {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-width: 0;
+    }
+
+    .side-col {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      position: sticky;
+      top: 72px;
+      max-height: calc(100vh - 90px);
+    }
+
+    @media (max-width: 1080px) {
+      .side-col {
+        position: static;
+        max-height: none;
+      }
+    }
+
+    /* Cards */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow-sm);
+      overflow: hidden;
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-subtle);
+    }
+
+    .card-title {
+      font-size: 14px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .card-body {
+      padding: 14px 16px;
+    }
+
+    /* Empty Welcome */
+    .empty-state {
+      padding: 40px 24px;
+      text-align: center;
+      color: var(--ink-muted);
+    }
+
+    .empty-state h2 {
+      margin: 0 0 8px;
+      font-size: 16px;
+      color: var(--ink);
+    }
+
+    .empty-state p {
+      margin: 0 auto 18px;
+      max-width: 540px;
+      font-size: 13px;
+    }
+
+    .empty-actions {
+      display: flex;
+      justify-content: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    /* Media + Keyframe Stage */
+    .media-stage {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 14px;
+    }
+
+    .media-stage.has-frames {
+      grid-template-columns: minmax(0, 1fr) 300px;
+      align-items: stretch;
+    }
+
+    @media (max-width: 820px) {
+      .media-stage.has-frames {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+
+    .player-pane {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    video#media-video {
+      width: 100%;
+      max-height: 320px;
+      border-radius: var(--radius-sm);
+      background: #0B0B0D;
+      display: block;
+    }
+
+    audio#media-audio {
+      width: 100%;
+      display: block;
+    }
+
+    .player-controls-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .rate-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .rate-label {
+      font-size: 12px;
+      color: var(--ink-muted);
+      margin-right: 4px;
+    }
+
+    .keyframe-card {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .keyframe-img-wrap {
+      position: relative;
+      border-radius: 6px;
+      overflow: hidden;
+      background: #111114;
+      aspect-ratio: 16 / 9;
+      cursor: zoom-in;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .keyframe-img-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+    }
+
+    .keyframe-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--ink-2);
+    }
+
+    .keyframe-nav {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    /* Waveform */
+    .wave-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+
+    .wave-shortcuts {
+      font-size: 12px;
+      color: var(--ink-muted);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    kbd {
+      display: inline-block;
+      padding: 1px 5px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      border-radius: 4px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-subtle);
+      color: var(--ink);
+    }
+
+    .wave-canvas-wrap {
+      position: relative;
+      width: 100%;
+      height: 168px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      overflow: hidden;
+      user-select: none;
+      touch-action: none;
+    }
+
+    #waveform-canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+      cursor: crosshair;
+    }
+
+    .wave-scroll-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-top: 8px;
+    }
+
+    #wave-scroll {
+      flex: 1;
+      accent-color: var(--primary);
+    }
+
+    /* Selection Action Bar */
+    .selection-panel {
+      margin-top: 14px;
+      padding: 12px 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .selection-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .selection-times {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .time-input {
+      width: 84px;
+      text-align: center;
+      height: 30px !important;
+      padding: 0 6px !important;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 12px !important;
+    }
+
+    .enroll-input-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    #speaker-name-input {
+      min-width: 180px;
+      flex: 1;
+      max-width: 280px;
+    }
+
+    /* Verify Result */
+    .verify-box {
+      margin-top: 10px;
+      padding: 12px 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .verify-box.visible {
+      display: flex;
+    }
+
+    .verify-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .verify-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .verify-item {
+      display: grid;
+      grid-template-columns: 120px minmax(0, 1fr) 56px;
+      align-items: center;
+      gap: 10px;
+      font-size: 13px;
+    }
+
+    .verify-bar-track {
+      height: 8px;
+      border-radius: 999px;
+      background: var(--surface-subtle);
+      overflow: hidden;
+    }
+
+    .verify-bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--primary);
+      transition: width 0.2s ease;
+    }
+
+    .verify-bar-fill.matched {
+      background: var(--success);
+    }
+
+    /* Lower Split: Batch Queue + Recommendations */
+    .lower-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 16px;
+    }
+
+    @media (max-width: 900px) {
+      .lower-grid {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+
+    .queue-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .queue-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      flex-wrap: wrap;
+    }
+
+    .color-chip {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    .queue-name-input {
+      width: 112px;
+      height: 28px !important;
+      padding: 0 8px !important;
+      font-size: 12px !important;
+    }
+
+    .queue-range {
+      font-size: 12px;
+      color: var(--ink-2);
+      flex: 1;
+      min-width: 120px;
+    }
+
+    .queue-footer {
+      margin-top: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .enroll-summary {
+      margin-top: 10px;
+      padding: 9px 12px;
+      border-radius: var(--radius-sm);
+      font-size: 12px;
+      display: none;
+    }
+
+    .enroll-summary.visible {
+      display: block;
+    }
+
+    .enroll-summary.ok {
+      background: var(--success-soft);
+      color: var(--success);
+    }
+
+    .enroll-summary.warn {
+      background: var(--warn-soft);
+      color: var(--warn);
+    }
+
+    /* Recommendations */
+    .rec-groups {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      max-height: 400px;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
+
+    .rec-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .rec-group-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    .rec-card {
+      text-align: left;
+      width: 100%;
+      height: auto;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 4px;
+      white-space: normal;
+    }
+
+    .rec-card:hover {
+      border-color: var(--primary);
+      background: var(--primary-soft);
+    }
+
+    .rec-card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+    }
+
+    .rec-card-text {
+      font-size: 12px;
+      color: var(--ink-2);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+    }
+
+    /* Roster Sidebar */
+    .roster-card {
+      display: flex;
+      flex-direction: column;
+      max-height: calc(100vh - 96px);
+    }
+
+    .roster-search-wrap {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    #roster-search {
+      width: 100%;
+    }
+
+    .roster-list {
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      overflow-y: auto;
+    }
+
+    .roster-person {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .roster-person-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .roster-person-name {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-weight: 600;
+      font-size: 14px;
+    }
+
+    .roster-person-meta {
+      font-size: 12px;
+      color: var(--ink-muted);
+      margin-top: 2px;
+    }
+
+    .roster-details {
+      border-top: 1px dashed var(--border-strong);
+      padding-top: 6px;
+    }
+
+    .roster-details summary {
+      cursor: pointer;
+      font-size: 12px;
+      color: var(--ink-2);
+      user-select: none;
+      list-style: none;
+    }
+
+    .roster-details summary::before {
+      content: "▸ ";
+      display: inline-block;
+      transition: transform 0.14s ease;
+    }
+
+    .roster-details[open] summary::before {
+      transform: rotate(90deg);
+    }
+
+    .sample-list {
+      margin-top: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .sample-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 12px;
+    }
+
+    .sample-info {
+      min-width: 0;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+
+    .sample-name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--ink);
+    }
+
+    .sample-meta {
+      font-size: 11px;
+      color: var(--ink-muted);
+    }
+
+    .sample-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .muted-hint {
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    .hidden {
+      display: none !important;
+    }
+
+    /* Native Dialogs */
+    dialog {
+      padding: 0;
+      border: 1px solid var(--border-strong);
+      border-radius: 14px;
+      background: var(--surface);
+      color: var(--ink);
+      box-shadow: var(--shadow-md);
+      max-width: min(440px, calc(100vw - 32px));
+    }
+
+    dialog:modal {
+      overscroll-behavior: contain;
+    }
+
+    dialog::backdrop {
+      background: rgba(15, 15, 20, 0.56);
+      backdrop-filter: blur(3px);
+      overflow: hidden;
+      overscroll-behavior: contain;
+    }
+
+    dialog[open] {
+      display: flex;
+      flex-direction: column;
+    }
+
+    .dialog-form {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding: 18px 20px;
+      margin: 0;
+    }
+
+    .dialog-title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+    }
+
+    .dialog-desc {
+      margin: 0;
+      font-size: 13px;
+      color: var(--ink-2);
+    }
+
+    .dialog-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 6px;
+    }
+
+    #lightbox-dialog {
+      max-width: min(92vw, 1280px);
+      max-height: 90vh;
+    }
+
+    .lightbox-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-subtle);
+    }
+
+    .lightbox-body {
+      padding: 12px;
+      overflow: auto;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      background: #0D0D10;
+    }
+
+    #lightbox-img {
+      max-width: 100%;
+      max-height: 76vh;
+      object-fit: contain;
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>团队声纹标注工作台</span>
+      </div>
+      <div class="badges" id="model-badges"></div>
+    </div>
+    <div class="topbar-right">
+      <select id="meeting-select" aria-label="选择已有会议">
+        <option value="">选择已有会议目录…</option>
+      </select>
+      <button type="button" id="btn-pick-media">📂 导入本地视频/音频</button>
+      <button type="button" id="btn-theme-toggle" title="切换浅色或深色主题">☾ 深色</button>
+    </div>
+  </header>
+
+  <div id="toast-bar" class="toast-bar" role="status" aria-live="polite"></div>
+
+  <main class="layout">
+    <section class="main-col">
+      <!-- Empty Welcome Card -->
+      <div id="welcome-card" class="card">
+        <div class="empty-state">
+          <h2>从已有会议或本地音视频快速录入团队声纹</h2>
+          <p>
+            选择顶栏已有会议目录即可加载音轨、联动关键帧并自动高亮推荐独白段；也可以直接导入本地 MP4 / MKV / WAV / MP3 等视频或音频文件，在同一时间轴上连续标记多位同事后一次性批量提取 CAM++ 声纹入库。
+          </p>
+          <div class="empty-actions">
+            <button type="button" class="btn-primary" id="btn-welcome-pick">📂 导入本地视频/音频</button>
+            <button type="button" id="btn-welcome-latest" class="hidden">加载最近一场会议</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Active Workspace -->
+      <div id="workspace-area" class="hidden" style="display:flex;flex-direction:column;gap:16px;">
+        <!-- Media & Keyframe Card -->
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">
+              <span id="media-title">未加载媒体</span>
+              <span id="media-transcode-badge" class="badge warn hidden">已转轻音轨预览（原文件提取声纹）</span>
+            </div>
+            <div class="mono muted-hint" id="media-time-readout">00:00.0 / 00:00.0</div>
+          </div>
+          <div class="card-body">
+            <div id="media-stage" class="media-stage">
+              <div class="player-pane">
+                <video id="media-video" controls preload="metadata" class="hidden"></video>
+                <audio id="media-audio" controls preload="metadata" class="hidden"></audio>
+                <div class="player-controls-row">
+                  <div class="rate-group" id="rate-group">
+                    <span class="rate-label">倍速</span>
+                    <button type="button" class="btn-sm" data-rate="0.75">0.75x</button>
+                    <button type="button" class="btn-sm btn-active" data-rate="1">1x</button>
+                    <button type="button" class="btn-sm" data-rate="1.25">1.25x</button>
+                    <button type="button" class="btn-sm" data-rate="1.5">1.5x</button>
+                    <button type="button" class="btn-sm" data-rate="2">2x</button>
+                  </div>
+                  <div class="muted-hint" id="media-sub-info"></div>
+                </div>
+              </div>
+              <div id="keyframe-card" class="keyframe-card hidden">
+                <div class="keyframe-img-wrap" id="keyframe-img-wrap" title="点击放大查看关键帧">
+                  <img id="keyframe-img" alt="当前时间点会议关键帧">
+                </div>
+                <div class="keyframe-meta">
+                  <div>
+                    <span class="mono" id="keyframe-ts">00:00</span>
+                    <span id="keyframe-mark-badge" class="badge warn hidden">★ 打标帧</span>
+                  </div>
+                  <div class="keyframe-nav">
+                    <button type="button" class="btn-sm" id="btn-frame-prev" title="上一张关键帧">‹</button>
+                    <span class="mono muted-hint" id="keyframe-index">0/0</span>
+                    <button type="button" class="btn-sm" id="btn-frame-next" title="下一张关键帧">›</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Waveform & Annotation Card -->
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">波形时间轴与选区标注</div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <button type="button" class="btn-sm" id="btn-zoom-out" title="缩小时间轴">−</button>
+              <span class="mono muted-hint" id="zoom-readout">1.0x</span>
+              <button type="button" class="btn-sm" id="btn-zoom-in" title="放大时间轴">+</button>
+              <button type="button" class="btn-sm" id="btn-zoom-reset">重置缩放</button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="wave-toolbar">
+              <div class="wave-shortcuts">
+                <span>拖动选区 / 滚轮缩放</span>
+                <span><kbd>Space</kbd> 播放/暂停</span>
+                <span><kbd>[</kbd> 设起点</span>
+                <span><kbd>]</kbd> 设终点</span>
+                <span><kbd>L</kbd> 试听选区</span>
+              </div>
+              <div class="muted-hint" id="wave-status-text"></div>
+            </div>
+
+            <div class="wave-canvas-wrap" id="wave-canvas-wrap">
+              <canvas id="waveform-canvas"></canvas>
+            </div>
+
+            <div class="wave-scroll-row hidden" id="wave-scroll-row">
+              <span class="muted-hint">时间轴滚动</span>
+              <input type="range" id="wave-scroll" min="0" max="1000" value="0">
+            </div>
+
+            <!-- Selection Controls -->
+            <div class="selection-panel">
+              <div class="selection-row">
+                <div class="selection-times">
+                  <span class="muted-hint">选区</span>
+                  <input type="text" id="sel-start-input" class="time-input" aria-label="选区开始时间" value="00:00.0">
+                  <span class="muted-hint">~</span>
+                  <input type="text" id="sel-end-input" class="time-input" aria-label="选区结束时间" value="00:00.0">
+                  <button type="button" class="btn-sm" id="btn-set-start" title="将当前播放位置设为选区起点">[ 设为起点</button>
+                  <button type="button" class="btn-sm" id="btn-set-end" title="将当前播放位置设为选区终点">] 设为终点</button>
+                  <span id="duration-quality-badge" class="badge">未选区</span>
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <button type="button" class="btn-sm" id="btn-loop-preview">▶ 试听选区</button>
+                  <button type="button" class="btn-sm btn-soft" id="btn-verify">🔍 测测是谁</button>
+                  <button type="button" class="btn-sm" id="btn-detect-speech">✨ 自动检测人声</button>
+                </div>
+              </div>
+
+              <div class="enroll-input-row">
+                <input
+                  type="text"
+                  id="speaker-name-input"
+                  list="speaker-name-suggestions"
+                  placeholder="输入或选择发言人姓名（回车加入清单）"
+                  autocomplete="off"
+                >
+                <datalist id="speaker-name-suggestions"></datalist>
+                <button type="button" class="btn-primary" id="btn-add-queue">+ 加入待入库清单</button>
+              </div>
+            </div>
+
+            <!-- Verify Result Panel -->
+            <div id="verify-box" class="verify-box">
+              <div class="verify-head">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <strong>声纹试测结果</strong>
+                  <span id="verify-verdict-badge" class="badge"></span>
+                  <span id="verify-meta-text" class="muted-hint"></span>
+                </div>
+                <button type="button" class="btn-sm" id="btn-verify-close">关闭</button>
+              </div>
+              <div id="verify-list" class="verify-list"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Lower Split: Batch Queue + Recommendations -->
+        <div class="lower-grid">
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">
+                <span>待入库批量清单</span>
+                <span id="queue-count-badge" class="badge primary">0 条</span>
+              </div>
+              <button type="button" class="btn-sm" id="btn-clear-queue" disabled>清空清单</button>
+            </div>
+            <div class="card-body">
+              <div id="queue-list" class="queue-list"></div>
+              <div class="queue-footer">
+                <span class="muted-hint">可在同一音视频连续标记多位同事后统一入库</span>
+                <button type="button" class="btn-primary" id="btn-batch-enroll" disabled>🚀 批量提取入库 (0 条)</button>
+              </div>
+              <div id="enroll-summary" class="enroll-summary"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">
+                <span id="rec-panel-title">智能推荐独白与人声段</span>
+                <span id="rec-count-badge" class="badge">0 段</span>
+              </div>
+            </div>
+            <div class="card-body">
+              <div id="rec-groups" class="rec-groups"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right Sidebar: Team Voiceprint Roster -->
+    <aside class="side-col">
+      <div class="card roster-card">
+        <div class="card-header">
+          <div class="card-title">
+            <span>团队声纹花名册</span>
+            <span id="roster-count-badge" class="badge primary">0 人</span>
+          </div>
+          <button type="button" class="btn-sm" id="btn-refresh-roster" title="刷新花名册">↻ 刷新</button>
+        </div>
+        <div class="roster-search-wrap">
+          <input type="search" id="roster-search" placeholder="筛选已建档姓名…">
+        </div>
+        <div id="roster-list" class="roster-list"></div>
+      </div>
+    </aside>
+  </main>
+
+  <audio id="sample-preview-audio" preload="none" class="hidden"></audio>
+
+  <!-- Native Confirm Dialog -->
+  <dialog id="confirm-dialog">
+    <form method="dialog" class="dialog-form">
+      <h3 class="dialog-title" id="confirm-dialog-title">确认操作</h3>
+      <p class="dialog-desc" id="confirm-dialog-desc"></p>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" autofocus>取消</button>
+        <button type="submit" value="confirm" class="btn-danger" id="confirm-dialog-ok">确认删除</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Native Keyframe Lightbox Dialog -->
+  <dialog id="lightbox-dialog">
+    <div class="lightbox-head">
+      <strong id="lightbox-title">关键帧预览</strong>
+      <form method="dialog" style="margin:0;">
+        <button type="submit" value="close" class="btn-sm" autofocus>关闭</button>
+      </form>
+    </div>
+    <div class="lightbox-body">
+      <img id="lightbox-img" alt="放大的会议关键帧">
+    </div>
+  </dialog>
+
+  <script>
+    (function () {
+      'use strict';
+
+      var THEME_KEY = 'voice-studio-color-scheme';
+      var COLOR_PALETTE = [
+        '#4F46E5', '#0D9488', '#D97706', '#DB2777', '#2563EB',
+        '#7C3AED', '#059669', '#EA580C', '#0284C7', '#BE123C'
+      ];
+
+      var params = new URLSearchParams(window.location.search);
+      var TOKEN = params.get('token') || '';
+
+      var state = {
+        voices: [],
+        nameSuggestions: [],
+        meetings: [],
+        models: {
+          sherpa_installed: false,
+          speaker_embedding_ready: false,
+          silero_vad_ready: false
+        },
+        media: null,
+        frames: [],
+        currentFrameIdx: -1,
+        recommendations: [],
+        detectedSegments: [],
+        peaks: [],
+        zoom: 1,
+        viewStartRatio: 0,
+        selStart: 0,
+        selEnd: 0,
+        hasSelection: false,
+        loopingSelection: false,
+        loopRange: null,
+        queue: [],
+        nextQueueId: 1,
+        playingSampleFile: '',
+        pendingConfirmAction: null,
+        isEnrolling: false
+      };
+
+      // DOM refs
+      var elModelBadges = document.getElementById('model-badges');
+      var elMeetingSelect = document.getElementById('meeting-select');
+      var elBtnPickMedia = document.getElementById('btn-pick-media');
+      var elBtnWelcomePick = document.getElementById('btn-welcome-pick');
+      var elBtnWelcomeLatest = document.getElementById('btn-welcome-latest');
+      var elBtnThemeToggle = document.getElementById('btn-theme-toggle');
+      var elToastBar = document.getElementById('toast-bar');
+      var elWelcomeCard = document.getElementById('welcome-card');
+      var elWorkspaceArea = document.getElementById('workspace-area');
+
+      var elMediaTitle = document.getElementById('media-title');
+      var elTranscodeBadge = document.getElementById('media-transcode-badge');
+      var elMediaTimeReadout = document.getElementById('media-time-readout');
+      var elMediaStage = document.getElementById('media-stage');
+      var elMediaVideo = document.getElementById('media-video');
+      var elMediaAudio = document.getElementById('media-audio');
+      var elRateGroup = document.getElementById('rate-group');
+      var elMediaSubInfo = document.getElementById('media-sub-info');
+
+      var elKeyframeCard = document.getElementById('keyframe-card');
+      var elKeyframeImgWrap = document.getElementById('keyframe-img-wrap');
+      var elKeyframeImg = document.getElementById('keyframe-img');
+      var elKeyframeTs = document.getElementById('keyframe-ts');
+      var elKeyframeMarkBadge = document.getElementById('keyframe-mark-badge');
+      var elKeyframeIndex = document.getElementById('keyframe-index');
+      var elBtnFramePrev = document.getElementById('btn-frame-prev');
+      var elBtnFrameNext = document.getElementById('btn-frame-next');
+
+      var elWaveWrap = document.getElementById('wave-canvas-wrap');
+      var elCanvas = document.getElementById('waveform-canvas');
+      var elWaveScrollRow = document.getElementById('wave-scroll-row');
+      var elWaveScroll = document.getElementById('wave-scroll');
+      var elWaveStatus = document.getElementById('wave-status-text');
+      var elZoomReadout = document.getElementById('zoom-readout');
+      var elBtnZoomOut = document.getElementById('btn-zoom-out');
+      var elBtnZoomIn = document.getElementById('btn-zoom-in');
+      var elBtnZoomReset = document.getElementById('btn-zoom-reset');
+
+      var elSelStartInput = document.getElementById('sel-start-input');
+      var elSelEndInput = document.getElementById('sel-end-input');
+      var elBtnSetStart = document.getElementById('btn-set-start');
+      var elBtnSetEnd = document.getElementById('btn-set-end');
+      var elDurQualityBadge = document.getElementById('duration-quality-badge');
+      var elBtnLoopPreview = document.getElementById('btn-loop-preview');
+      var elBtnVerify = document.getElementById('btn-verify');
+      var elBtnDetectSpeech = document.getElementById('btn-detect-speech');
+      var elSpeakerNameInput = document.getElementById('speaker-name-input');
+      var elSpeakerDatalist = document.getElementById('speaker-name-suggestions');
+      var elBtnAddQueue = document.getElementById('btn-add-queue');
+
+      var elVerifyBox = document.getElementById('verify-box');
+      var elVerifyVerdictBadge = document.getElementById('verify-verdict-badge');
+      var elVerifyMetaText = document.getElementById('verify-meta-text');
+      var elVerifyList = document.getElementById('verify-list');
+      var elBtnVerifyClose = document.getElementById('btn-verify-close');
+
+      var elQueueCountBadge = document.getElementById('queue-count-badge');
+      var elQueueList = document.getElementById('queue-list');
+      var elBtnClearQueue = document.getElementById('btn-clear-queue');
+      var elBtnBatchEnroll = document.getElementById('btn-batch-enroll');
+      var elEnrollSummary = document.getElementById('enroll-summary');
+
+      var elRecPanelTitle = document.getElementById('rec-panel-title');
+      var elRecCountBadge = document.getElementById('rec-count-badge');
+      var elRecGroups = document.getElementById('rec-groups');
+
+      var elRosterCountBadge = document.getElementById('roster-count-badge');
+      var elBtnRefreshRoster = document.getElementById('btn-refresh-roster');
+      var elRosterSearch = document.getElementById('roster-search');
+      var elRosterList = document.getElementById('roster-list');
+      var elSampleAudio = document.getElementById('sample-preview-audio');
+
+      var elConfirmDialog = document.getElementById('confirm-dialog');
+      var elConfirmTitle = document.getElementById('confirm-dialog-title');
+      var elConfirmDesc = document.getElementById('confirm-dialog-desc');
+      var elConfirmOk = document.getElementById('confirm-dialog-ok');
+      var elLightboxDialog = document.getElementById('lightbox-dialog');
+      var elLightboxTitle = document.getElementById('lightbox-title');
+      var elLightboxImg = document.getElementById('lightbox-img');
+
+      var toastTimer = null;
+
+      function showToast(msg, kind) {
+        elToastBar.textContent = String(msg || '');
+        elToastBar.className = 'toast-bar visible' + (kind ? ' ' + kind : '');
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () {
+          elToastBar.className = 'toast-bar';
+        }, 3600);
+      }
+
+      // Theme management (light-dark meta without .dark class)
+      var darkMql = window.matchMedia('(prefers-color-scheme: dark)');
+
+      function getSystemScheme() {
+        return darkMql.matches ? 'dark' : 'light';
+      }
+
+      function getEffectiveScheme() {
+        var meta = document.querySelector('meta[name="color-scheme"]');
+        var content = meta ? meta.getAttribute('content') : 'light dark';
+        if (content === 'dark') return 'dark';
+        if (content === 'light') return 'light';
+        return getSystemScheme();
+      }
+
+      function applySchemeFromStorage() {
+        var meta = document.querySelector('meta[name="color-scheme"]');
+        if (!meta) return;
+        var saved = null;
+        try {
+          saved = localStorage.getItem(THEME_KEY);
+        } catch (_) {}
+        if (saved === 'light' || saved === 'dark') {
+          meta.setAttribute('content', saved);
+        } else {
+          meta.setAttribute('content', 'light dark');
+        }
+        updateThemeButton();
+        drawWaveform();
+      }
+
+      function updateThemeButton() {
+        var dark = getEffectiveScheme() === 'dark';
+        elBtnThemeToggle.textContent = dark ? '☀ 浅色' : '☾ 深色';
+      }
+
+      elBtnThemeToggle.addEventListener('click', function () {
+        var meta = document.querySelector('meta[name="color-scheme"]');
+        if (!meta) return;
+        var next = getEffectiveScheme() === 'dark' ? 'light' : 'dark';
+        var sys = getSystemScheme();
+        try {
+          if (next === sys) {
+            localStorage.removeItem(THEME_KEY);
+            meta.setAttribute('content', 'light dark');
+          } else {
+            localStorage.setItem(THEME_KEY, next);
+            meta.setAttribute('content', next);
+          }
+        } catch (_) {
+          meta.setAttribute('content', next);
+        }
+        updateThemeButton();
+        drawWaveform();
+      });
+
+      window.addEventListener('storage', function (ev) {
+        if (ev.key === THEME_KEY || ev.key === null) {
+          applySchemeFromStorage();
+        }
+      });
+
+      if (typeof darkMql.addEventListener === 'function') {
+        darkMql.addEventListener('change', function () {
+          updateThemeButton();
+          drawWaveform();
+        });
+      }
+
+      // Utilities
+      function hashColor(name) {
+        var s = String(name || 'default');
+        var h = 0;
+        for (var i = 0; i < s.length; i++) {
+          h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+        }
+        return COLOR_PALETTE[Math.abs(h) % COLOR_PALETTE.length];
+      }
+
+      function formatTime(sec, withTenths) {
+        var v = Math.max(0, Number(sec) || 0);
+        var h = Math.floor(v / 3600);
+        var m = Math.floor((v % 3600) / 60);
+        var s = v % 60;
+        var sStr = withTenths ? s.toFixed(1).padStart(4, '0') : String(Math.floor(s)).padStart(2, '0');
+        var mStr = String(m).padStart(2, '0');
+        if (h > 0) {
+          return String(h).padStart(2, '0') + ':' + mStr + ':' + sStr;
+        }
+        return mStr + ':' + sStr;
+      }
+
+      function parseTimeInput(raw) {
+        var txt = String(raw || '').trim();
+        if (!txt) return NaN;
+        if (txt.indexOf(':') === -1) {
+          var n = Number(txt);
+          return Number.isFinite(n) && n >= 0 ? n : NaN;
+        }
+        var parts = txt.split(':');
+        if (parts.length === 2) {
+          var mm = Number(parts[0]);
+          var ss = Number(parts[1]);
+          if (Number.isFinite(mm) && Number.isFinite(ss) && mm >= 0 && ss >= 0 && ss < 60) {
+            return mm * 60 + ss;
+          }
+          return NaN;
+        }
+        if (parts.length === 3) {
+          var hh = Number(parts[0]);
+          var m2 = Number(parts[1]);
+          var s2 = Number(parts[2]);
+          if (
+            Number.isFinite(hh) && Number.isFinite(m2) && Number.isFinite(s2) &&
+            hh >= 0 && m2 >= 0 && m2 < 60 && s2 >= 0 && s2 < 60
+          ) {
+            return hh * 3600 + m2 * 60 + s2;
+          }
+          return NaN;
+        }
+        return NaN;
+      }
+
+      function getActivePlayer() {
+        if (!state.media) return null;
+        return state.media.is_video ? elMediaVideo : elMediaAudio;
+      }
+
+      function getDuration() {
+        var p = getActivePlayer();
+        if (p && Number.isFinite(p.duration) && p.duration > 0) {
+          return p.duration;
+        }
+        return state.media ? Number(state.media.duration_sec || 0) : 0;
+      }
+
+      async function apiFetch(path, options) {
+        var opts = Object.assign({}, options || {});
+        var headers = new Headers(opts.headers || {});
+        if (TOKEN) {
+          headers.set('X-Studio-Token', TOKEN);
+        }
+        if (opts.body && typeof opts.body === 'object' && !(opts.body instanceof FormData)) {
+          headers.set('Content-Type', 'application/json');
+          opts.body = JSON.stringify(opts.body);
+        }
+        opts.headers = headers;
+        var resp = await fetch(path, opts);
+        var data = null;
+        try {
+          data = await resp.json();
+        } catch (_) {
+          data = { error: '服务端返回了非 JSON 响应（HTTP ' + resp.status + '）' };
+        }
+        if (!resp.ok) {
+          throw new Error((data && data.error) || ('请求失败（HTTP ' + resp.status + '）'));
+        }
+        return data;
+      }
+
+      // Render topbar model badges
+      function renderModelBadges() {
+        var frag = document.createDocumentFragment();
+        var m = state.models;
+        var bCam = document.createElement('span');
+        bCam.className = 'badge ' + (m.speaker_embedding_ready ? 'ok' : 'warn');
+        bCam.textContent = m.speaker_embedding_ready ? '● CAM++ 声纹就绪' : '▲ CAM++ 未下载';
+        bCam.title = m.speaker_embedding_ready
+          ? '已就绪，可直接提取与试测声纹'
+          : '请运行 meeting-assistant speech download --only speaker';
+        frag.appendChild(bCam);
+
+        var bVad = document.createElement('span');
+        bVad.className = 'badge ' + (m.silero_vad_ready ? 'ok' : '');
+        bVad.textContent = m.silero_vad_ready ? '● Silero VAD 就绪' : '○ 人声检测走静音兜底';
+        frag.appendChild(bVad);
+
+        elModelBadges.replaceChildren(frag);
+      }
+
+      function renderMeetingSelector() {
+        var curVal = elMeetingSelect.value;
+        var frag = document.createDocumentFragment();
+        var opt0 = document.createElement('option');
+        opt0.value = '';
+        opt0.textContent = state.meetings.length > 0
+          ? '选择已有会议目录（共 ' + state.meetings.length + ' 场）…'
+          : '暂无已录制会议目录';
+        frag.appendChild(opt0);
+
+        state.meetings.forEach(function (mt) {
+          var opt = document.createElement('option');
+          opt.value = mt.meeting_id;
+          var label = mt.meeting_id;
+          if (mt.title) label += ' · ' + mt.title;
+          label += ' [' + formatTime(mt.duration_sec, false) + ']';
+          if (mt.has_spk_data) label += ' ★';
+          opt.textContent = label;
+          frag.appendChild(opt);
+        });
+        elMeetingSelect.replaceChildren(frag);
+        if (curVal) elMeetingSelect.value = curVal;
+
+        if (state.meetings.length > 0) {
+          elBtnWelcomeLatest.classList.remove('hidden');
+          var latest = state.meetings[0];
+          elBtnWelcomeLatest.textContent = '加载最近会议：' + (latest.title || latest.meeting_id);
+        } else {
+          elBtnWelcomeLatest.classList.add('hidden');
+        }
+      }
+
+      function renderNameSuggestions() {
+        var names = [];
+        var seen = Object.create(null);
+        state.voices.forEach(function (v) {
+          var n = String(v.name || '').trim();
+          if (n && !seen[n.toLowerCase()]) {
+            seen[n.toLowerCase()] = true;
+            names.push(n);
+          }
+        });
+        state.nameSuggestions.forEach(function (raw) {
+          var n = String(raw || '').trim();
+          if (n && !seen[n.toLowerCase()]) {
+            seen[n.toLowerCase()] = true;
+            names.push(n);
+          }
+        });
+        var frag = document.createDocumentFragment();
+        names.forEach(function (n) {
+          var opt = document.createElement('option');
+          opt.value = n;
+          frag.appendChild(opt);
+        });
+        elSpeakerDatalist.replaceChildren(frag);
+      }
+
+      // Keyframe Sync
+      function findNearestFrameIndex(sec) {
+        var frames = state.frames;
+        if (!frames.length) return -1;
+        var lo = 0;
+        var hi = frames.length - 1;
+        var best = 0;
+        while (lo <= hi) {
+          var mid = (lo + hi) >> 1;
+          if (frames[mid].offset_sec <= sec) {
+            best = mid;
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        return best;
+      }
+
+      function showFrameAtIndex(idx) {
+        if (!state.frames.length || idx < 0 || idx >= state.frames.length) return;
+        if (state.currentFrameIdx === idx && elKeyframeImg.getAttribute('src')) return;
+        state.currentFrameIdx = idx;
+        var fr = state.frames[idx];
+        elKeyframeImg.setAttribute('src', fr.url);
+        elKeyframeTs.textContent = formatTime(fr.offset_sec, false);
+        elKeyframeIndex.textContent = (idx + 1) + '/' + state.frames.length;
+        if (fr.is_mark) {
+          elKeyframeMarkBadge.classList.remove('hidden');
+        } else {
+          elKeyframeMarkBadge.classList.add('hidden');
+        }
+      }
+
+      function syncKeyframeForTime(sec) {
+        if (!state.frames.length) return;
+        var idx = findNearestFrameIndex(sec);
+        if (idx >= 0) showFrameAtIndex(idx);
+      }
+
+      // Selection & Quality Indicator
+      function setSelection(startSec, endSec, opts) {
+        var dur = getDuration();
+        var s = Math.max(0, Number(startSec) || 0);
+        var e = Math.max(0, Number(endSec) || 0);
+        if (dur > 0) {
+          s = Math.min(s, dur);
+          e = Math.min(e, dur);
+        }
+        if (e < s) {
+          var tmp = s;
+          s = e;
+          e = tmp;
+        }
+        state.selStart = s;
+        state.selEnd = e;
+        state.hasSelection = e - s >= 0.05;
+        elSelStartInput.value = formatTime(s, true);
+        elSelEndInput.value = formatTime(e, true);
+        updateDurationQualityBadge();
+        if (opts && opts.ensureVisible && dur > 0) {
+          ensureRangeVisible(s, e);
+        }
+        drawWaveform();
+      }
+
+      function updateDurationQualityBadge() {
+        var len = state.hasSelection ? (state.selEnd - state.selStart) : 0;
+        if (!state.hasSelection || len < 0.05) {
+          elDurQualityBadge.className = 'badge';
+          elDurQualityBadge.textContent = '未选区';
+          return;
+        }
+        var label = '时长 ' + len.toFixed(1) + 's';
+        if (len < 3.0) {
+          elDurQualityBadge.className = 'badge warn';
+          elDurQualityBadge.textContent = label + ' · 偏短（建议 5~15s）';
+        } else if (len < 5.0) {
+          elDurQualityBadge.className = 'badge';
+          elDurQualityBadge.textContent = label + ' · 可用（5~15s 更稳）';
+        } else if (len <= 15.0) {
+          elDurQualityBadge.className = 'badge ok';
+          elDurQualityBadge.textContent = label + ' · 推荐时长';
+        } else if (len <= 25.0) {
+          elDurQualityBadge.className = 'badge';
+          elDurQualityBadge.textContent = label + ' · 较长';
+        } else {
+          elDurQualityBadge.className = 'badge warn';
+          elDurQualityBadge.textContent = label + ' · 偏长（建议 5~15s）';
+        }
+      }
+
+      // Loop preview
+      function stopLoopPreview() {
+        state.loopingSelection = false;
+        state.loopRange = null;
+        elBtnLoopPreview.textContent = '▶ 试听选区';
+        elBtnLoopPreview.classList.remove('btn-active');
+      }
+
+      function startLoopRange(startSec, endSec) {
+        var p = getActivePlayer();
+        if (!p) return;
+        if (endSec - startSec < 0.2) {
+          showToast('请先在波形上拖出至少 0.5 秒的选区', 'warn');
+          return;
+        }
+        stopSamplePreview();
+        state.loopingSelection = true;
+        state.loopRange = { start: startSec, end: endSec };
+        elBtnLoopPreview.textContent = '⏹ 停止试听';
+        elBtnLoopPreview.classList.add('btn-active');
+        p.currentTime = startSec;
+        syncKeyframeForTime(startSec);
+        p.play().catch(function () {});
+      }
+
+      function toggleSelectionLoop() {
+        if (state.loopingSelection) {
+          var p = getActivePlayer();
+          if (p) p.pause();
+          stopLoopPreview();
+          return;
+        }
+        if (!state.hasSelection || state.selEnd - state.selStart < 0.2) {
+          showToast('请先拖选一段语音区间再试听', 'warn');
+          return;
+        }
+        startLoopRange(state.selStart, state.selEnd);
+      }
+
+      // Waveform Zoom / Pan / Canvas Rendering
+      function getViewWindow() {
+        var dur = getDuration();
+        if (dur <= 0) return { start: 0, end: 1, span: 1 };
+        var span = dur / state.zoom;
+        var maxStart = Math.max(0, dur - span);
+        var start = Math.min(maxStart, Math.max(0, state.viewStartRatio * dur));
+        return { start: start, end: start + span, span: span };
+      }
+
+      function updateZoomUI() {
+        elZoomReadout.textContent = state.zoom.toFixed(1) + 'x';
+        if (state.zoom > 1.01) {
+          elWaveScrollRow.classList.remove('hidden');
+          var maxRatio = Math.max(0.0001, 1 - 1 / state.zoom);
+          elWaveScroll.value = String(Math.round((state.viewStartRatio / maxRatio) * 1000));
+        } else {
+          elWaveScrollRow.classList.add('hidden');
+          state.viewStartRatio = 0;
+          elWaveScroll.value = '0';
+        }
+      }
+
+      function setZoom(newZoom, anchorRatio) {
+        var clamped = Math.max(1, Math.min(40, newZoom));
+        var anchor = typeof anchorRatio === 'number' ? anchorRatio : 0.5;
+        var oldSpanRatio = 1 / state.zoom;
+        var newSpanRatio = 1 / clamped;
+        var anchorGlobal = state.viewStartRatio + anchor * oldSpanRatio;
+        var nextStart = anchorGlobal - anchor * newSpanRatio;
+        var maxStart = Math.max(0, 1 - newSpanRatio);
+        state.zoom = clamped;
+        state.viewStartRatio = Math.max(0, Math.min(maxStart, nextStart));
+        updateZoomUI();
+        drawWaveform();
+      }
+
+      function ensureRangeVisible(s, e) {
+        var dur = getDuration();
+        if (dur <= 0 || state.zoom <= 1.01) return;
+        var win = getViewWindow();
+        if (s >= win.start && e <= win.end) return;
+        var mid = (s + e) / 2;
+        var targetStart = Math.max(0, Math.min(dur - win.span, mid - win.span / 2));
+        state.viewStartRatio = targetStart / dur;
+        updateZoomUI();
+      }
+
+      function timeToX(sec, width) {
+        var win = getViewWindow();
+        return ((sec - win.start) / Math.max(0.0001, win.span)) * width;
+      }
+
+      function xToTime(x, width) {
+        var win = getViewWindow();
+        var dur = getDuration();
+        var ratio = Math.max(0, Math.min(1, x / Math.max(1, width)));
+        return Math.max(0, Math.min(dur, win.start + ratio * win.span));
+      }
+
+      function drawWaveform() {
+        if (!state.media) return;
+        var rect = elWaveWrap.getBoundingClientRect();
+        var width = Math.max(200, Math.floor(rect.width));
+        var height = Math.max(120, Math.floor(rect.height));
+        var dpr = window.devicePixelRatio || 1;
+        if (elCanvas.width !== Math.floor(width * dpr) || elCanvas.height !== Math.floor(height * dpr)) {
+          elCanvas.width = Math.floor(width * dpr);
+          elCanvas.height = Math.floor(height * dpr);
+        }
+        var ctx = elCanvas.getContext('2d');
+        ctx.save();
+        ctx.scale(dpr, dpr);
+
+        var isDark = getEffectiveScheme() === 'dark';
+        var bgCol = isDark ? '#1F1F24' : '#F6F4EE';
+        var rulerBg = isDark ? '#18181C' : '#EFECE4';
+        var rulerBorder = isDark ? '#2E2E34' : '#E2DFD7';
+        var tickText = isDark ? '#9A9AA8' : '#78716C';
+        var barCol = isDark ? '#6366F1' : '#6366F1';
+        var barPlayed = isDark ? '#A5B4FC' : '#3730A3';
+        var midLineCol = isDark ? 'rgba(255,255,255,0.08)' : 'rgba(28,25,23,0.08)';
+        var recFill = isDark ? 'rgba(74, 222, 128, 0.14)' : 'rgba(22, 163, 74, 0.12)';
+        var recBorder = isDark ? 'rgba(74, 222, 128, 0.4)' : 'rgba(22, 163, 74, 0.35)';
+        var selFill = isDark ? 'rgba(129, 140, 248, 0.24)' : 'rgba(79, 70, 229, 0.16)';
+        var selStroke = isDark ? '#A5B4FC' : '#4F46E5';
+
+        var rulerH = 24;
+        var waveTop = rulerH;
+        var waveH = height - rulerH;
+        var midY = waveTop + waveH / 2;
+
+        ctx.fillStyle = bgCol;
+        ctx.fillRect(0, 0, width, height);
+
+        ctx.fillStyle = rulerBg;
+        ctx.fillRect(0, 0, width, rulerH);
+        ctx.strokeStyle = rulerBorder;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(0, rulerH + 0.5);
+        ctx.lineTo(width, rulerH + 0.5);
+        ctx.stroke();
+
+        var dur = getDuration();
+        var win = getViewWindow();
+
+        // Time ticks
+        if (dur > 0) {
+          var targetTicks = Math.max(4, Math.floor(width / 95));
+          var rawStep = win.span / targetTicks;
+          var steps = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
+          var step = steps[steps.length - 1];
+          for (var si = 0; si < steps.length; si++) {
+            if (steps[si] >= rawStep) {
+              step = steps[si];
+              break;
+            }
+          }
+          var firstTick = Math.ceil(win.start / step) * step;
+          ctx.fillStyle = tickText;
+          ctx.font = '11px "Cascadia Mono", Consolas, monospace';
+          ctx.textBaseline = 'middle';
+          for (var t = firstTick; t <= win.end + 0.001; t += step) {
+            var tx = timeToX(t, width);
+            ctx.strokeStyle = rulerBorder;
+            ctx.beginPath();
+            ctx.moveTo(tx + 0.5, rulerH - 6);
+            ctx.lineTo(tx + 0.5, rulerH);
+            ctx.stroke();
+            ctx.fillText(formatTime(t, step < 1), Math.min(width - 42, Math.max(4, tx + 3)), rulerH / 2);
+          }
+        }
+
+        // Highlight recommendations / detected speech segments
+        var highlights = state.recommendations.length > 0 ? state.recommendations : state.detectedSegments;
+        if (dur > 0 && highlights.length > 0) {
+          highlights.forEach(function (seg) {
+            if (seg.end_sec < win.start || seg.start_sec > win.end) return;
+            var x1 = Math.max(0, timeToX(seg.start_sec, width));
+            var x2 = Math.min(width, timeToX(seg.end_sec, width));
+            if (x2 - x1 < 1) return;
+            ctx.fillStyle = recFill;
+            ctx.fillRect(x1, waveTop, x2 - x1, waveH);
+            ctx.fillStyle = recBorder;
+            ctx.fillRect(x1, height - 3, x2 - x1, 3);
+          });
+        }
+
+        // Center baseline
+        ctx.strokeStyle = midLineCol;
+        ctx.beginPath();
+        ctx.moveTo(0, midY);
+        ctx.lineTo(width, midY);
+        ctx.stroke();
+
+        // Waveform bars
+        var peaks = state.peaks;
+        var player = getActivePlayer();
+        var curTime = player ? Number(player.currentTime || 0) : 0;
+
+        if (peaks.length > 0 && dur > 0) {
+          var startIdx = Math.floor((win.start / dur) * peaks.length);
+          var endIdx = Math.ceil((win.end / dur) * peaks.length);
+          startIdx = Math.max(0, startIdx);
+          endIdx = Math.min(peaks.length, endIdx);
+          var barStep = 3;
+          var barW = 2;
+          var maxAmpH = waveH * 0.42;
+
+          for (var px = 0; px < width; px += barStep) {
+            var t0 = xToTime(px, width);
+            var t1 = xToTime(px + barStep, width);
+            var i0 = Math.max(0, Math.min(peaks.length - 1, Math.floor((t0 / dur) * peaks.length)));
+            var i1 = Math.max(i0 + 1, Math.min(peaks.length, Math.ceil((t1 / dur) * peaks.length)));
+            var peak = 0;
+            for (var k = i0; k < i1; k++) {
+              if (peaks[k] > peak) peak = peaks[k];
+            }
+            var h = Math.max(2, peak * maxAmpH * 2);
+            ctx.fillStyle = t0 <= curTime ? barPlayed : barCol;
+            ctx.globalAlpha = t0 <= curTime ? 0.9 : 0.58;
+            ctx.fillRect(px, midY - h / 2, barW, h);
+          }
+          ctx.globalAlpha = 1;
+        }
+
+        // Queued multi-speaker labeled regions
+        if (dur > 0 && state.queue.length > 0) {
+          ctx.font = '600 11px "PingFang SC", "Microsoft YaHei UI", sans-serif';
+          ctx.textBaseline = 'top';
+          state.queue.forEach(function (item) {
+            if (item.end_sec < win.start || item.start_sec > win.end) return;
+            var x1 = Math.max(0, timeToX(item.start_sec, width));
+            var x2 = Math.min(width, timeToX(item.end_sec, width));
+            if (x2 - x1 < 2) return;
+            var col = hashColor(item.name);
+            ctx.fillStyle = col;
+            ctx.globalAlpha = 0.2;
+            ctx.fillRect(x1, waveTop, x2 - x1, waveH);
+            ctx.globalAlpha = 0.92;
+            ctx.fillRect(x1, waveTop, x2 - x1, 3);
+            var labelText = item.name;
+            var tw = ctx.measureText(labelText).width + 10;
+            var pillW = Math.min(Math.max(tw, 28), Math.max(28, x2 - x1));
+            ctx.fillRect(x1, waveTop + 4, pillW, 18);
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillText(labelText, x1 + 5, waveTop + 6, Math.max(18, pillW - 8));
+            ctx.globalAlpha = 1;
+          });
+        }
+
+        // Active selection overlay with draggable handles
+        if (dur > 0 && state.hasSelection) {
+          var sx1 = timeToX(state.selStart, width);
+          var sx2 = timeToX(state.selEnd, width);
+          if (sx2 >= 0 && sx1 <= width) {
+            var cx1 = Math.max(0, sx1);
+            var cx2 = Math.min(width, sx2);
+            ctx.fillStyle = selFill;
+            ctx.fillRect(cx1, waveTop, Math.max(2, cx2 - cx1), waveH);
+            ctx.strokeStyle = selStroke;
+            ctx.lineWidth = 2;
+            ctx.strokeRect(cx1 + 1, waveTop + 1, Math.max(2, cx2 - cx1 - 2), waveH - 2);
+
+            // Handle grips
+            ctx.fillStyle = selStroke;
+            if (sx1 >= -6 && sx1 <= width + 6) {
+              ctx.fillRect(sx1 - 3, midY - 18, 6, 36);
+            }
+            if (sx2 >= -6 && sx2 <= width + 6) {
+              ctx.fillRect(sx2 - 3, midY - 18, 6, 36);
+            }
+          }
+        }
+
+        // Playhead
+        if (dur > 0 && curTime >= win.start && curTime <= win.end) {
+          var phX = timeToX(curTime, width);
+          ctx.strokeStyle = '#EF4444';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(phX, rulerH);
+          ctx.lineTo(phX, height);
+          ctx.stroke();
+
+          ctx.fillStyle = '#EF4444';
+          ctx.beginPath();
+          ctx.moveTo(phX - 5, rulerH - 8);
+          ctx.lineTo(phX + 5, rulerH - 8);
+          ctx.lineTo(phX, rulerH);
+          ctx.closePath();
+          ctx.fill();
+        }
+
+        ctx.restore();
+      }
+
+      // Pointer drag/zoom on canvas
+      var dragMode = null; // 'new' | 'left' | 'right'
+      var dragAnchorTime = 0;
+      var dragStartX = 0;
+      var dragMoved = false;
+
+      function getCanvasLocalX(ev) {
+        var rect = elCanvas.getBoundingClientRect();
+        return Math.max(0, Math.min(rect.width, ev.clientX - rect.left));
+      }
+
+      function hitTestHandle(localX, width) {
+        if (!state.hasSelection) return null;
+        var sx1 = timeToX(state.selStart, width);
+        var sx2 = timeToX(state.selEnd, width);
+        if (Math.abs(localX - sx1) <= 8) return 'left';
+        if (Math.abs(localX - sx2) <= 8) return 'right';
+        return null;
+      }
+
+      elCanvas.addEventListener('pointerdown', function (ev) {
+        if (!state.media || ev.button !== 0) return;
+        var rect = elCanvas.getBoundingClientRect();
+        var lx = getCanvasLocalX(ev);
+        dragStartX = lx;
+        dragMoved = false;
+        var hit = hitTestHandle(lx, rect.width);
+        if (hit) {
+          dragMode = hit;
+        } else {
+          dragMode = 'new';
+          dragAnchorTime = xToTime(lx, rect.width);
+        }
+        elCanvas.setPointerCapture(ev.pointerId);
+      });
+
+      elCanvas.addEventListener('pointermove', function (ev) {
+        if (!state.media) return;
+        var rect = elCanvas.getBoundingClientRect();
+        var lx = getCanvasLocalX(ev);
+
+        if (!dragMode) {
+          var hit = hitTestHandle(lx, rect.width);
+          elCanvas.style.cursor = hit ? 'ew-resize' : 'crosshair';
+          return;
+        }
+
+        var t = xToTime(lx, rect.width);
+        if (Math.abs(lx - dragStartX) > 4) {
+          dragMoved = true;
+        }
+        if (dragMode === 'left') {
+          setSelection(Math.min(t, state.selEnd - 0.1), state.selEnd);
+        } else if (dragMode === 'right') {
+          setSelection(state.selStart, Math.max(t, state.selStart + 0.1));
+        } else if (dragMode === 'new' && dragMoved) {
+          setSelection(dragAnchorTime, t);
+        }
+      });
+
+      elCanvas.addEventListener('pointerup', function (ev) {
+        if (!dragMode) return;
+        var rect = elCanvas.getBoundingClientRect();
+        var lx = getCanvasLocalX(ev);
+        var wasNew = dragMode === 'new';
+        dragMode = null;
+        try {
+          elCanvas.releasePointerCapture(ev.pointerId);
+        } catch (_) {}
+
+        if (wasNew && !dragMoved) {
+          var t = xToTime(lx, rect.width);
+          var p = getActivePlayer();
+          if (p) {
+            stopLoopPreview();
+            p.currentTime = t;
+            syncKeyframeForTime(t);
+            updateTimeReadout();
+            drawWaveform();
+          }
+        }
+      });
+
+      elCanvas.addEventListener('wheel', function (ev) {
+        if (!state.media) return;
+        ev.preventDefault();
+        var rect = elCanvas.getBoundingClientRect();
+        var ratio = getCanvasLocalX(ev) / Math.max(1, rect.width);
+        var factor = ev.deltaY < 0 ? 1.25 : 0.8;
+        setZoom(state.zoom * factor, ratio);
+      }, { passive: false });
+
+      elWaveScroll.addEventListener('input', function () {
+        var maxRatio = Math.max(0, 1 - 1 / state.zoom);
+        state.viewStartRatio = (Number(elWaveScroll.value) / 1000) * maxRatio;
+        drawWaveform();
+      });
+
+      elBtnZoomIn.addEventListener('click', function () { setZoom(state.zoom * 1.5, 0.5); });
+      elBtnZoomOut.addEventListener('click', function () { setZoom(state.zoom / 1.5, 0.5); });
+      elBtnZoomReset.addEventListener('click', function () { setZoom(1, 0.5); });
+
+      // Media Player Events
+      function updateTimeReadout() {
+        var p = getActivePlayer();
+        var cur = p ? Number(p.currentTime || 0) : 0;
+        var dur = getDuration();
+        elMediaTimeReadout.textContent = formatTime(cur, true) + ' / ' + formatTime(dur, true);
+      }
+
+      function attachPlayerEvents(player) {
+        player.addEventListener('loadedmetadata', function () {
+          if (state.media && Number.isFinite(player.duration) && player.duration > 0) {
+            state.media.duration_sec = player.duration;
+          }
+          updateTimeReadout();
+          drawWaveform();
+        });
+        player.addEventListener('timeupdate', function () {
+          var cur = Number(player.currentTime || 0);
+          if (state.loopingSelection && state.loopRange) {
+            if (cur >= state.loopRange.end || cur < state.loopRange.start - 0.15) {
+              player.currentTime = state.loopRange.start;
+              cur = state.loopRange.start;
+            }
+          }
+          syncKeyframeForTime(cur);
+          updateTimeReadout();
+          drawWaveform();
+        });
+        player.addEventListener('pause', function () {
+          if (state.loopingSelection) {
+            stopLoopPreview();
+          }
+          drawWaveform();
+        });
+      }
+
+      attachPlayerEvents(elMediaVideo);
+      attachPlayerEvents(elMediaAudio);
+
+      // Playback rate
+      elRateGroup.addEventListener('click', function (ev) {
+        var btn = ev.target.closest('button[data-rate]');
+        if (!btn) return;
+        var rate = Number(btn.getAttribute('data-rate') || '1');
+        elMediaVideo.playbackRate = rate;
+        elMediaAudio.playbackRate = rate;
+        var all = elRateGroup.querySelectorAll('button[data-rate]');
+        for (var i = 0; i < all.length; i++) {
+          all[i].classList.toggle('btn-active', all[i] === btn);
+        }
+      });
+
+      // Keyframe prev / next / lightbox
+      elBtnFramePrev.addEventListener('click', function () {
+        if (!state.frames.length) return;
+        var nextIdx = Math.max(0, state.currentFrameIdx - 1);
+        showFrameAtIndex(nextIdx);
+        var p = getActivePlayer();
+        if (p) p.currentTime = state.frames[nextIdx].offset_sec;
+      });
+
+      elBtnFrameNext.addEventListener('click', function () {
+        if (!state.frames.length) return;
+        var nextIdx = Math.min(state.frames.length - 1, state.currentFrameIdx + 1);
+        showFrameAtIndex(nextIdx);
+        var p = getActivePlayer();
+        if (p) p.currentTime = state.frames[nextIdx].offset_sec;
+      });
+
+      elKeyframeImgWrap.addEventListener('click', function () {
+        if (state.currentFrameIdx < 0 || !state.frames[state.currentFrameIdx]) return;
+        var fr = state.frames[state.currentFrameIdx];
+        elLightboxTitle.textContent = '关键帧 @ ' + formatTime(fr.offset_sec, false) + (fr.is_mark ? ' ★ 打标帧' : '');
+        elLightboxImg.setAttribute('src', fr.url);
+        elLightboxDialog.showModal();
+      });
+
+      // Load media into workspace
+      async function activateMedia(mediaObj, extra) {
+        stopLoopPreview();
+        elMediaVideo.pause();
+        elMediaAudio.pause();
+        elMediaVideo.removeAttribute('src');
+        elMediaAudio.removeAttribute('src');
+
+        state.media = mediaObj;
+        state.frames = (extra && extra.frames) || [];
+        state.currentFrameIdx = -1;
+        state.recommendations = (extra && extra.recommendations) || [];
+        state.detectedSegments = [];
+        state.peaks = [];
+        state.zoom = 1;
+        state.viewStartRatio = 0;
+        state.queue = [];
+        state.hasSelection = false;
+        state.selStart = 0;
+        state.selEnd = 0;
+
+        elWelcomeCard.classList.add('hidden');
+        elWorkspaceArea.classList.remove('hidden');
+        elVerifyBox.classList.remove('visible');
+        elEnrollSummary.className = 'enroll-summary';
+        elMediaTitle.textContent = mediaObj.display_name || '未命名媒体';
+        elTranscodeBadge.classList.toggle('hidden', !mediaObj.transcoded_audio_only);
+
+        if (mediaObj.is_video) {
+          elMediaVideo.classList.remove('hidden');
+          elMediaAudio.classList.add('hidden');
+          elMediaVideo.setAttribute('src', mediaObj.stream_url);
+          elMediaVideo.load();
+          elMediaSubInfo.textContent = '本地视频零拷贝直播 · 提取声纹走原文件高保真裁切';
+        } else {
+          elMediaAudio.classList.remove('hidden');
+          elMediaVideo.classList.add('hidden');
+          elMediaAudio.setAttribute('src', mediaObj.stream_url);
+          elMediaAudio.load();
+          elMediaSubInfo.textContent = mediaObj.meeting_id
+            ? '会议目录：' + mediaObj.meeting_id
+            : '本地音频直播';
+        }
+
+        if (state.frames.length > 0 && !mediaObj.is_video) {
+          elMediaStage.classList.add('has-frames');
+          elKeyframeCard.classList.remove('hidden');
+          showFrameAtIndex(0);
+        } else {
+          elMediaStage.classList.remove('has-frames');
+          elKeyframeCard.classList.add('hidden');
+        }
+
+        updateZoomUI();
+        setSelection(0, 0);
+        renderQueue();
+        renderRecommendations();
+        updateTimeReadout();
+        elWaveStatus.textContent = '正在提取波形…';
+        drawWaveform();
+
+        try {
+          var wf = await apiFetch('/api/media/' + encodeURIComponent(mediaObj.media_id) + '/waveform?bins=1600');
+          if (state.media && state.media.media_id === mediaObj.media_id) {
+            state.peaks = Array.isArray(wf.peaks) ? wf.peaks : [];
+            if (wf.duration_sec > 0 && (!state.media.duration_sec || state.media.duration_sec <= 0)) {
+              state.media.duration_sec = wf.duration_sec;
+            }
+            elWaveStatus.textContent = '波形已就绪（' + state.peaks.length + ' 点）';
+            updateTimeReadout();
+            drawWaveform();
+          }
+        } catch (err) {
+          elWaveStatus.textContent = '波形加载失败：' + err.message;
+          showToast(err.message, 'error');
+        }
+      }
+
+      async function loadMeetingById(meetingId) {
+        if (!meetingId) return;
+        try {
+          elWaveStatus.textContent = '正在加载会议…';
+          var data = await apiFetch('/api/media/load-meeting', {
+            method: 'POST',
+            body: { meeting_id: meetingId }
+          });
+          elMeetingSelect.value = meetingId;
+          await activateMedia(data.media, {
+            frames: data.frames || [],
+            recommendations: data.recommendations || []
+          });
+          showToast('已加载会议：' + meetingId, 'ok');
+        } catch (err) {
+          showToast(err.message, 'error');
+        }
+      }
+
+      async function pickLocalMedia() {
+        elBtnPickMedia.disabled = true;
+        elBtnWelcomePick.disabled = true;
+        try {
+          var data = await apiFetch('/api/media/pick', { method: 'POST', body: {} });
+          if (data.cancelled) {
+            return;
+          }
+          elMeetingSelect.value = '';
+          await activateMedia(data.media, { frames: [], recommendations: [] });
+          showToast('已导入：' + data.media.display_name, 'ok');
+        } catch (err) {
+          showToast(err.message, 'error');
+        } finally {
+          elBtnPickMedia.disabled = false;
+          elBtnWelcomePick.disabled = false;
+        }
+      }
+
+      elMeetingSelect.addEventListener('change', function () {
+        if (elMeetingSelect.value) {
+          loadMeetingById(elMeetingSelect.value);
+        }
+      });
+
+      elBtnPickMedia.addEventListener('click', pickLocalMedia);
+      elBtnWelcomePick.addEventListener('click', pickLocalMedia);
+      elBtnWelcomeLatest.addEventListener('click', function () {
+        if (state.meetings.length > 0) {
+          loadMeetingById(state.meetings[0].meeting_id);
+        }
+      });
+
+      // Selection time inputs & [ / ] buttons
+      function applyManualTimeInputs() {
+        var s = parseTimeInput(elSelStartInput.value);
+        var e = parseTimeInput(elSelEndInput.value);
+        if (Number.isNaN(s) || Number.isNaN(e)) {
+          elSelStartInput.value = formatTime(state.selStart, true);
+          elSelEndInput.value = formatTime(state.selEnd, true);
+          showToast('时间格式支持秒数或 MM:SS.s', 'warn');
+          return;
+        }
+        setSelection(s, e);
+      }
+
+      elSelStartInput.addEventListener('change', applyManualTimeInputs);
+      elSelEndInput.addEventListener('change', applyManualTimeInputs);
+
+      function markStartAtPlayhead() {
+        var p = getActivePlayer();
+        if (!p) return;
+        var cur = Number(p.currentTime || 0);
+        var nextEnd = state.hasSelection && state.selEnd > cur ? state.selEnd : Math.min(getDuration(), cur + 8.0);
+        setSelection(cur, nextEnd);
+      }
+
+      function markEndAtPlayhead() {
+        var p = getActivePlayer();
+        if (!p) return;
+        var cur = Number(p.currentTime || 0);
+        var nextStart = state.hasSelection && state.selStart < cur ? state.selStart : Math.max(0, cur - 8.0);
+        setSelection(nextStart, cur);
+      }
+
+      elBtnSetStart.addEventListener('click', markStartAtPlayhead);
+      elBtnSetEnd.addEventListener('click', markEndAtPlayhead);
+      elBtnLoopPreview.addEventListener('click', toggleSelectionLoop);
+
+      // Detect speech (VAD / ffmpeg silencedetect)
+      elBtnDetectSpeech.addEventListener('click', async function () {
+        if (!state.media) return;
+        elBtnDetectSpeech.disabled = true;
+        var origText = elBtnDetectSpeech.textContent;
+        elBtnDetectSpeech.textContent = '检测中…';
+        try {
+          var data = await apiFetch('/api/media/' + encodeURIComponent(state.media.media_id) + '/detect-speech', {
+            method: 'POST',
+            body: {}
+          });
+          state.detectedSegments = Array.isArray(data.segments) ? data.segments : [];
+          renderRecommendations();
+          drawWaveform();
+          var engineLabel = data.engine === 'silero_vad' ? 'Silero VAD' : '静音能量检测';
+          showToast(engineLabel + ' 检出 ' + state.detectedSegments.length + ' 段可用人声', 'ok');
+        } catch (err) {
+          showToast(err.message, 'error');
+        } finally {
+          elBtnDetectSpeech.disabled = false;
+          elBtnDetectSpeech.textContent = origText;
+        }
+      });
+
+      // Verify ("测测是谁")
+      elBtnVerify.addEventListener('click', async function () {
+        if (!state.media) return;
+        if (!state.hasSelection || state.selEnd - state.selStart < 0.4) {
+          showToast('请先选择至少 0.4 秒的语音区间再试测', 'warn');
+          return;
+        }
+        elBtnVerify.disabled = true;
+        var origText = elBtnVerify.textContent;
+        elBtnVerify.textContent = '匹配中…';
+        try {
+          var data = await apiFetch('/api/voices/verify', {
+            method: 'POST',
+            body: {
+              media_id: state.media.media_id,
+              start_sec: state.selStart,
+              end_sec: state.selEnd
+            }
+          });
+          renderVerifyResult(data);
+        } catch (err) {
+          showToast(err.message, 'error');
+        } finally {
+          elBtnVerify.disabled = false;
+          elBtnVerify.textContent = origText;
+        }
+      });
+
+      elBtnVerifyClose.addEventListener('click', function () {
+        elVerifyBox.classList.remove('visible');
+      });
+
+      function renderVerifyResult(data) {
+        elVerifyBox.classList.add('visible');
+        var reasonMap = {
+          matched: '命中：' + data.matched_name + '（' + (Number(data.matched_score) * 100).toFixed(1) + '%）',
+          empty_roster: '未命中：花名册为空',
+          below_threshold: '未命中：最高相似度低于阈值',
+          ambiguous_margin: '未命中：前两名分差过小（易混淆）',
+          invalid_embedding: '未命中：未提取到有效人声特征'
+        };
+        elVerifyVerdictBadge.className = 'badge ' + (data.matched ? 'ok' : 'warn');
+        elVerifyVerdictBadge.textContent = reasonMap[data.reason] || '未命中';
+        elVerifyMetaText.textContent =
+          '阈值 ' + Number(data.threshold || 0).toFixed(2) +
+          ' · 分差要求 ' + Number(data.min_margin || 0).toFixed(2) +
+          (data.duration_sec ? (' · 试测片段 ' + Number(data.duration_sec).toFixed(1) + 's') : '');
+
+        var frag = document.createDocumentFragment();
+        var candidates = Array.isArray(data.candidates) ? data.candidates : [];
+        if (!candidates.length) {
+          var emptyP = document.createElement('div');
+          emptyP.className = 'muted-hint';
+          emptyP.textContent = '当前花名册尚无声纹记录，请先添加并入库至少 1 位同事的声纹。';
+          frag.appendChild(emptyP);
+        } else {
+          candidates.forEach(function (cand, idx) {
+            var row = document.createElement('div');
+            row.className = 'verify-item';
+
+            var nameSpan = document.createElement('span');
+            nameSpan.textContent = (idx + 1) + '. ' + cand.name;
+            if (data.matched && cand.name === data.matched_name) {
+              nameSpan.style.fontWeight = '700';
+            }
+
+            var track = document.createElement('div');
+            track.className = 'verify-bar-track';
+            var fill = document.createElement('div');
+            fill.className = 'verify-bar-fill' + (data.matched && cand.name === data.matched_name ? ' matched' : '');
+            var pct = Math.max(0, Math.min(100, Number(cand.score || 0) * 100));
+            fill.style.width = pct.toFixed(1) + '%';
+            track.appendChild(fill);
+
+            var scoreSpan = document.createElement('span');
+            scoreSpan.className = 'mono';
+            scoreSpan.style.textAlign = 'right';
+            scoreSpan.textContent = pct.toFixed(1) + '%';
+
+            row.appendChild(nameSpan);
+            row.appendChild(track);
+            row.appendChild(scoreSpan);
+            frag.appendChild(row);
+          });
+        }
+        elVerifyList.replaceChildren(frag);
+      }
+
+      // Batch Queue
+      function addCurrentSelectionToQueue() {
+        if (!state.media) return;
+        var name = String(elSpeakerNameInput.value || '').trim();
+        if (!name) {
+          showToast('请先输入或选择发言人姓名', 'warn');
+          elSpeakerNameInput.focus();
+          return;
+        }
+        if (!state.hasSelection || state.selEnd - state.selStart < 0.5) {
+          showToast('选区时长至少需要 0.5 秒（建议 5~15 秒）', 'warn');
+          return;
+        }
+        state.queue.push({
+          id: state.nextQueueId++,
+          name: name,
+          start_sec: Number(state.selStart.toFixed(2)),
+          end_sec: Number(state.selEnd.toFixed(2))
+        });
+        renderQueue();
+        drawWaveform();
+        showToast('已加入待入库清单：' + name, 'ok');
+      }
+
+      elBtnAddQueue.addEventListener('click', addCurrentSelectionToQueue);
+      elSpeakerNameInput.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          addCurrentSelectionToQueue();
+        }
+      });
+
+      elBtnClearQueue.addEventListener('click', function () {
+        state.queue = [];
+        elEnrollSummary.className = 'enroll-summary';
+        renderQueue();
+        drawWaveform();
+      });
+
+      function renderQueue() {
+        var count = state.queue.length;
+        elQueueCountBadge.textContent = count + ' 条';
+        elBtnClearQueue.disabled = count === 0 || state.isEnrolling;
+        elBtnBatchEnroll.disabled = count === 0 || state.isEnrolling;
+        elBtnBatchEnroll.textContent = state.isEnrolling
+          ? '正在提取声纹…'
+          : '🚀 批量提取入库 (' + count + ' 条)';
+
+        var frag = document.createDocumentFragment();
+        if (count === 0) {
+          var p = document.createElement('div');
+          p.className = 'muted-hint';
+          p.textContent = '暂未添加待入库片段。请在波形上拖选独白区间、输入姓名后点击“加入待入库清单”。';
+          frag.appendChild(p);
+        } else {
+          state.queue.forEach(function (item) {
+            var row = document.createElement('div');
+            row.className = 'queue-item';
+
+            var chip = document.createElement('span');
+            chip.className = 'color-chip';
+            chip.style.background = hashColor(item.name);
+
+            var nameInput = document.createElement('input');
+            nameInput.type = 'text';
+            nameInput.name = 'queue-speaker-' + item.id;
+            nameInput.className = 'queue-name-input';
+            nameInput.value = item.name;
+            nameInput.setAttribute('list', 'speaker-name-suggestions');
+            nameInput.setAttribute('aria-label', '修改发言人姓名');
+            nameInput.addEventListener('change', function () {
+              var nextName = nameInput.value.trim();
+              if (nextName) {
+                item.name = nextName;
+                chip.style.background = hashColor(item.name);
+                drawWaveform();
+              } else {
+                nameInput.value = item.name;
+              }
+            });
+
+            var rangeSpan = document.createElement('span');
+            rangeSpan.className = 'queue-range mono';
+            var dur = Math.max(0, item.end_sec - item.start_sec);
+            rangeSpan.textContent = formatTime(item.start_sec, true) + ' ~ ' + formatTime(item.end_sec, true) + ' (' + dur.toFixed(1) + 's)';
+
+            var btnPlay = document.createElement('button');
+            btnPlay.type = 'button';
+            btnPlay.className = 'btn-sm';
+            btnPlay.textContent = '▶';
+            btnPlay.title = '选中并试听该片段';
+            btnPlay.addEventListener('click', function () {
+              setSelection(item.start_sec, item.end_sec, { ensureVisible: true });
+              startLoopRange(item.start_sec, item.end_sec);
+            });
+
+            var btnDel = document.createElement('button');
+            btnDel.type = 'button';
+            btnDel.className = 'btn-danger-ghost';
+            btnDel.textContent = '移除';
+            btnDel.addEventListener('click', function () {
+              state.queue = state.queue.filter(function (q) { return q.id !== item.id; });
+              renderQueue();
+              drawWaveform();
+            });
+
+            row.appendChild(chip);
+            row.appendChild(nameInput);
+            row.appendChild(rangeSpan);
+            row.appendChild(btnPlay);
+            row.appendChild(btnDel);
+            frag.appendChild(row);
+          });
+        }
+        elQueueList.replaceChildren(frag);
+      }
+
+      elBtnBatchEnroll.addEventListener('click', async function () {
+        if (!state.media || !state.queue.length || state.isEnrolling) return;
+        state.isEnrolling = true;
+        renderQueue();
+        elEnrollSummary.className = 'enroll-summary';
+        try {
+          var payloadItems = state.queue.map(function (item) {
+            return {
+              name: item.name,
+              start_sec: item.start_sec,
+              end_sec: item.end_sec
+            };
+          });
+          var data = await apiFetch('/api/voices/batch-enroll', {
+            method: 'POST',
+            body: {
+              media_id: state.media.media_id,
+              items: payloadItems
+            }
+          });
+          if (Array.isArray(data.voices)) {
+            state.voices = data.voices;
+            renderNameSuggestions();
+            renderRoster();
+          }
+
+          var results = Array.isArray(data.results) ? data.results : [];
+          var remaining = [];
+          var errors = [];
+          results.forEach(function (res, idx) {
+            if (!res.ok) {
+              if (state.queue[idx]) remaining.push(state.queue[idx]);
+              errors.push((res.name || '未命名') + '：' + (res.error || '失败'));
+            }
+          });
+          state.queue = remaining;
+          renderQueue();
+          drawWaveform();
+
+          var okCnt = Number(data.enrolled_count || 0);
+          var failCnt = Number(data.failed_count || 0);
+          elEnrollSummary.className = 'enroll-summary visible ' + (failCnt > 0 ? 'warn' : 'ok');
+          if (failCnt === 0) {
+            elEnrollSummary.textContent = '已完成批量入库：成功提取 ' + okCnt + ' 条声纹样本并更新花名册均值向量。';
+            showToast('成功入库 ' + okCnt + ' 条声纹样本', 'ok');
+          } else {
+            elEnrollSummary.textContent = '成功 ' + okCnt + ' 条，失败 ' + failCnt + ' 条（失败项已保留在清单）：' + errors.join('；');
+            showToast('部分条目入库失败，请检查提示', 'warn');
+          }
+        } catch (err) {
+          elEnrollSummary.className = 'enroll-summary visible warn';
+          elEnrollSummary.textContent = '批量入库失败：' + err.message;
+          showToast(err.message, 'error');
+        } finally {
+          state.isEnrolling = false;
+          renderQueue();
+        }
+      });
+
+      // Recommendations & Detected Speech Panel
+      function renderRecommendations() {
+        var frag = document.createDocumentFragment();
+        var hasRec = state.recommendations.length > 0;
+        var hasVad = state.detectedSegments.length > 0;
+
+        if (hasRec) {
+          elRecPanelTitle.textContent = '智能推荐独白（按发言人分组）';
+          elRecCountBadge.textContent = state.recommendations.length + ' 段';
+
+          var groupsMap = Object.create(null);
+          var groupOrder = [];
+          state.recommendations.forEach(function (rec) {
+            var key = rec.speaker || '未知发言人';
+            if (!groupsMap[key]) {
+              groupsMap[key] = [];
+              groupOrder.push(key);
+            }
+            groupsMap[key].push(rec);
+          });
+
+          groupOrder.forEach(function (spk) {
+            var items = groupsMap[spk];
+            var grp = document.createElement('div');
+            grp.className = 'rec-group';
+
+            var head = document.createElement('div');
+            head.className = 'rec-group-head';
+            var dot = document.createElement('span');
+            dot.className = 'color-chip';
+            dot.style.background = hashColor(spk);
+            var spkText = document.createElement('span');
+            spkText.textContent = spk;
+            head.appendChild(dot);
+            head.appendChild(spkText);
+
+            var hint = items[0] && items[0].name_hint;
+            if (hint && hint !== spk) {
+              var hintBadge = document.createElement('span');
+              hintBadge.className = 'badge primary';
+              hintBadge.textContent = '疑似：' + hint;
+              head.appendChild(hintBadge);
+            }
+            grp.appendChild(head);
+
+            items.forEach(function (rec) {
+              var btn = document.createElement('button');
+              btn.type = 'button';
+              btn.className = 'rec-card';
+
+              var top = document.createElement('div');
+              top.className = 'rec-card-top';
+              var ts = document.createElement('span');
+              ts.className = 'mono';
+              ts.textContent = formatTime(rec.start_sec, true) + ' ~ ' + formatTime(rec.end_sec, true);
+              var durBadge = document.createElement('span');
+              durBadge.className = 'badge ok';
+              durBadge.textContent = Number(rec.duration_sec).toFixed(1) + 's';
+              top.appendChild(ts);
+              top.appendChild(durBadge);
+              btn.appendChild(top);
+
+              if (rec.text_preview) {
+                var prev = document.createElement('div');
+                prev.className = 'rec-card-text';
+                prev.textContent = rec.text_preview;
+                btn.appendChild(prev);
+              }
+
+              btn.addEventListener('click', function () {
+                stopLoopPreview();
+                setSelection(rec.start_sec, rec.end_sec, { ensureVisible: true });
+                var p = getActivePlayer();
+                if (p) {
+                  p.currentTime = rec.start_sec;
+                  syncKeyframeForTime(rec.start_sec);
+                  updateTimeReadout();
+                  drawWaveform();
+                }
+                if (rec.name_hint) {
+                  elSpeakerNameInput.value = rec.name_hint;
+                } else if (rec.speaker && rec.speaker.indexOf('发言人 ') !== 0 && rec.speaker.indexOf('SPK_') !== 0) {
+                  elSpeakerNameInput.value = rec.speaker;
+                }
+              });
+
+              grp.appendChild(btn);
+            });
+            frag.appendChild(grp);
+          });
+        } else if (hasVad) {
+          elRecPanelTitle.textContent = '自动检测人声片段';
+          elRecCountBadge.textContent = state.detectedSegments.length + ' 段';
+
+          state.detectedSegments.forEach(function (seg, idx) {
+            var btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'rec-card';
+
+            var top = document.createElement('div');
+            top.className = 'rec-card-top';
+            var ts = document.createElement('span');
+            ts.className = 'mono';
+            ts.textContent = '#' + (idx + 1) + '  ' + formatTime(seg.start_sec, true) + ' ~ ' + formatTime(seg.end_sec, true);
+            var durBadge = document.createElement('span');
+            durBadge.className = 'badge ' + (seg.recommended ? 'ok' : '');
+            durBadge.textContent = Number(seg.duration_sec).toFixed(1) + 's' + (seg.recommended ? ' · 推荐' : '');
+            top.appendChild(ts);
+            top.appendChild(durBadge);
+            btn.appendChild(top);
+
+            btn.addEventListener('click', function () {
+              stopLoopPreview();
+              setSelection(seg.start_sec, seg.end_sec, { ensureVisible: true });
+              var p = getActivePlayer();
+              if (p) {
+                p.currentTime = seg.start_sec;
+                syncKeyframeForTime(seg.start_sec);
+                updateTimeReadout();
+                drawWaveform();
+              }
+            });
+
+            frag.appendChild(btn);
+          });
+        } else {
+          elRecPanelTitle.textContent = '智能推荐独白与人声段';
+          elRecCountBadge.textContent = '0 段';
+          var empty = document.createElement('div');
+          empty.className = 'muted-hint';
+          empty.textContent = '当前媒体暂无预生成推荐独白。可点击上方“✨ 自动检测人声”自动定位人声段，或直接在波形上拖选。';
+          frag.appendChild(empty);
+        }
+
+        elRecGroups.replaceChildren(frag);
+      }
+
+      // Sample Preview Audio
+      function stopSamplePreview() {
+        elSampleAudio.pause();
+        elSampleAudio.removeAttribute('src');
+        if (state.playingSampleFile) {
+          state.playingSampleFile = '';
+          renderRoster();
+        }
+      }
+
+      elSampleAudio.addEventListener('ended', function () {
+        state.playingSampleFile = '';
+        renderRoster();
+      });
+
+      function toggleSamplePreview(filename) {
+        if (state.playingSampleFile === filename) {
+          stopSamplePreview();
+          return;
+        }
+        var mainPlayer = getActivePlayer();
+        if (mainPlayer) mainPlayer.pause();
+        stopLoopPreview();
+        state.playingSampleFile = filename;
+        elSampleAudio.setAttribute(
+          'src',
+          '/api/voices/samples/' + encodeURIComponent(filename) + '?token=' + encodeURIComponent(TOKEN)
+        );
+        elSampleAudio.play().catch(function () {
+          showToast('无法播放该样本文件', 'error');
+          state.playingSampleFile = '';
+          renderRoster();
+        });
+        renderRoster();
+      }
+
+      // Native Confirm Dialog
+      function openConfirmDialog(title, desc, okLabel, onConfirm) {
+        elConfirmTitle.textContent = title;
+        elConfirmDesc.textContent = desc;
+        elConfirmOk.textContent = okLabel || '确认删除';
+        state.pendingConfirmAction = onConfirm;
+        elConfirmDialog.showModal();
+      }
+
+      elConfirmDialog.addEventListener('close', function () {
+        var decision = elConfirmDialog.returnValue;
+        elConfirmDialog.returnValue = '';
+        var action = state.pendingConfirmAction;
+        state.pendingConfirmAction = null;
+        if (decision === 'confirm' && typeof action === 'function') {
+          action();
+        }
+      });
+
+      // Roster Sidebar
+      function renderRoster() {
+        var keyword = String(elRosterSearch.value || '').trim().toLowerCase();
+        var filtered = state.voices.filter(function (v) {
+          if (!keyword) return true;
+          return String(v.name || '').toLowerCase().indexOf(keyword) !== -1;
+        });
+
+        elRosterCountBadge.textContent = state.voices.length + ' 人';
+        var frag = document.createDocumentFragment();
+
+        if (filtered.length === 0) {
+          var empty = document.createElement('div');
+          empty.className = 'muted-hint';
+          empty.style.padding = '16px 4px';
+          empty.textContent = state.voices.length === 0
+            ? '团队声纹花名册暂无记录。请从左侧选择语音片段提取入库。'
+            : '没有匹配筛选条件的姓名。';
+          frag.appendChild(empty);
+        } else {
+          filtered.forEach(function (person) {
+            var card = document.createElement('div');
+            card.className = 'roster-person';
+
+            var head = document.createElement('div');
+            head.className = 'roster-person-head';
+
+            var left = document.createElement('div');
+            var nameLine = document.createElement('div');
+            nameLine.className = 'roster-person-name';
+            var dot = document.createElement('span');
+            dot.className = 'color-chip';
+            dot.style.background = hashColor(person.name);
+            var nameTxt = document.createElement('span');
+            nameTxt.textContent = person.name;
+            nameLine.appendChild(dot);
+            nameLine.appendChild(nameTxt);
+
+            var meta = document.createElement('div');
+            meta.className = 'roster-person-meta';
+            var totalDur = Number(person.total_duration_sec || 0).toFixed(1);
+            var upd = person.updated_at ? (' · ' + String(person.updated_at).replace('T', ' ').slice(0, 16)) : '';
+            meta.textContent = person.sample_count + ' 条样本 · 共 ' + totalDur + 's' + upd;
+
+            left.appendChild(nameLine);
+            left.appendChild(meta);
+
+            var btnDelPerson = document.createElement('button');
+            btnDelPerson.type = 'button';
+            btnDelPerson.className = 'btn-danger-ghost';
+            btnDelPerson.textContent = '🗑 删除';
+            btnDelPerson.title = '移除该成员及其全部样本';
+            btnDelPerson.addEventListener('click', function () {
+              openConfirmDialog(
+                '删除声纹档案',
+                '确定移除「' + person.name + '」及其全部 ' + person.sample_count + ' 条声纹样本文件吗？此操作不可撤销。',
+                '确认删除整人',
+                async function () {
+                  try {
+                    stopSamplePreview();
+                    var data = await apiFetch('/api/voices/person', {
+                      method: 'DELETE',
+                      body: { name: person.name }
+                    });
+                    state.voices = data.voices || [];
+                    renderNameSuggestions();
+                    renderRoster();
+                    showToast('已移除声纹档案：' + person.name, 'ok');
+                  } catch (err) {
+                    showToast(err.message, 'error');
+                  }
+                }
+              );
+            });
+
+            head.appendChild(left);
+            head.appendChild(btnDelPerson);
+            card.appendChild(head);
+
+            var details = document.createElement('details');
+            details.className = 'roster-details';
+            var sampleDetails = Array.isArray(person.sample_details) ? person.sample_details : [];
+            var summary = document.createElement('summary');
+            summary.textContent = '查看并回听 ' + sampleDetails.length + ' 条样本';
+            details.appendChild(summary);
+
+            var sampleList = document.createElement('div');
+            sampleList.className = 'sample-list';
+            sampleDetails.forEach(function (smp, idx) {
+              var sRow = document.createElement('div');
+              sRow.className = 'sample-row';
+
+              var info = document.createElement('div');
+              info.className = 'sample-info';
+              var sName = document.createElement('span');
+              sName.className = 'sample-name mono';
+              sName.textContent = '#' + (idx + 1) + ' ' + (smp.filename || smp.file);
+              var sMeta = document.createElement('span');
+              sMeta.className = 'sample-meta mono';
+              var sTime = smp.added_at ? (' · ' + String(smp.added_at).replace('T', ' ').slice(5, 16)) : '';
+              sMeta.textContent = Number(smp.duration_sec || 0).toFixed(2) + 's' + sTime;
+              info.appendChild(sName);
+              info.appendChild(sMeta);
+
+              var actions = document.createElement('div');
+              actions.className = 'sample-actions';
+
+              var btnPlaySmp = document.createElement('button');
+              btnPlaySmp.type = 'button';
+              btnPlaySmp.className = 'btn-sm' + (state.playingSampleFile === smp.filename ? ' btn-active' : '');
+              btnPlaySmp.textContent = state.playingSampleFile === smp.filename ? '⏹' : '▶';
+              btnPlaySmp.title = '回听单条声纹样本';
+              btnPlaySmp.addEventListener('click', function () {
+                toggleSamplePreview(smp.filename);
+              });
+
+              var btnDelSmp = document.createElement('button');
+              btnDelSmp.type = 'button';
+              btnDelSmp.className = 'btn-danger-ghost';
+              btnDelSmp.textContent = '🗑';
+              btnDelSmp.title = '删除此条杂音样本并重算均值向量';
+              btnDelSmp.addEventListener('click', function () {
+                var isLast = sampleDetails.length <= 1;
+                var msg = isLast
+                  ? '这是「' + person.name + '」的最后一条样本，删除后将一并移除该成员档案，确定继续吗？'
+                  : '确定删除「' + person.name + '」的样本 ' + smp.filename + ' 吗？系统将用剩余样本自动重算声纹均值向量。';
+                openConfirmDialog(
+                  '删除单条声纹样本',
+                  msg,
+                  '确认删除样本',
+                  async function () {
+                    try {
+                      if (state.playingSampleFile === smp.filename) {
+                        stopSamplePreview();
+                      }
+                      var data = await apiFetch('/api/voices/sample', {
+                        method: 'DELETE',
+                        body: { name: person.name, sample_file: smp.file || smp.filename }
+                      });
+                      state.voices = data.voices || [];
+                      renderNameSuggestions();
+                      renderRoster();
+                      showToast(
+                        data.result && data.result.person_removed
+                          ? '已删除最后一条样本并移除档案：' + person.name
+                          : '已删除样本并重算「' + person.name + '」均值声纹',
+                        'ok'
+                      );
+                    } catch (err) {
+                      showToast(err.message, 'error');
+                    }
+                  }
+                );
+              });
+
+              actions.appendChild(btnPlaySmp);
+              actions.appendChild(btnDelSmp);
+              sRow.appendChild(info);
+              sRow.appendChild(actions);
+              sampleList.appendChild(sRow);
+            });
+
+            details.appendChild(sampleList);
+            card.appendChild(details);
+            frag.appendChild(card);
+          });
+        }
+
+        elRosterList.replaceChildren(frag);
+      }
+
+      elRosterSearch.addEventListener('input', renderRoster);
+      elBtnRefreshRoster.addEventListener('click', loadBootstrap);
+
+      // Keyboard Shortcuts (ignored while typing or when any modal dialog is open)
+      document.addEventListener('keydown', function (ev) {
+        if (elConfirmDialog.open || elLightboxDialog.open) return;
+        var active = document.activeElement;
+        if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT' || active.isContentEditable)) {
+          return;
+        }
+        if (!state.media) return;
+
+        if (ev.code === 'Space') {
+          ev.preventDefault();
+          var p = getActivePlayer();
+          if (!p) return;
+          if (p.paused) {
+            stopSamplePreview();
+            p.play().catch(function () {});
+          } else {
+            p.pause();
+          }
+        } else if (ev.key === '[') {
+          ev.preventDefault();
+          markStartAtPlayhead();
+        } else if (ev.key === ']') {
+          ev.preventDefault();
+          markEndAtPlayhead();
+        } else if (ev.key === 'l' || ev.key === 'L') {
+          ev.preventDefault();
+          toggleSelectionLoop();
+        }
+      });
+
+      window.addEventListener('resize', function () {
+        drawWaveform();
+      });
+
+      // Bootstrap
+      async function loadBootstrap() {
+        try {
+          var data = await apiFetch('/api/bootstrap');
+          state.voices = Array.isArray(data.voices) ? data.voices : [];
+          state.nameSuggestions = Array.isArray(data.name_suggestions) ? data.name_suggestions : [];
+          state.meetings = Array.isArray(data.meetings) ? data.meetings : [];
+          state.models = data.models || state.models;
+
+          renderModelBadges();
+          renderMeetingSelector();
+          renderNameSuggestions();
+          renderRoster();
+        } catch (err) {
+          showToast('初始化工作台失败：' + err.message, 'error');
+        }
+      }
+
+      updateThemeButton();
+      loadBootstrap();
+    })();
+  </script>
+</body>
+</html>

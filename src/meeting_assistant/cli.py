@@ -424,6 +424,31 @@ def _cmd_voices_remove(args: argparse.Namespace, config: AppConfig) -> int:
     return 0
 
 
+def _cmd_voices_ui(args: argparse.Namespace, config: AppConfig) -> int:
+    from meeting_assistant.voice_studio import VoiceStudioServer
+
+    server = VoiceStudioServer(config, port=int(args.port))
+    url = server.start()
+    print(f"[voices] 团队声纹标注工作台已启动：{url}", flush=True)
+    print("[voices] 按 Ctrl+C 停止本地工作台服务。", flush=True)
+    if not bool(args.no_browser):
+        try:
+            server.open_browser()
+        except Exception as exc:
+            print(
+                f"[voices] 自动打开浏览器失败（请手动复制上方链接访问）：{exc}",
+                file=sys.stderr,
+            )
+    try:
+        while server.is_running:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("\n[voices] 正在停止团队声纹标注工作台...")
+    finally:
+        server.stop()
+    return 0
+
+
 def _cmd_deferred_module(
     module_name: str,
     entry_func: str,
@@ -631,7 +656,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_voices = subparsers.add_parser(
         "voices",
         parents=[common],
-        help="管理团队声纹花名册（列出、注册/追加样本、移除）",
+        help="管理团队声纹花名册（列出、注册/追加样本、移除、启动可视化标注工作台）",
     )
     voices_sub = p_voices.add_subparsers(dest="voices_command", required=True)
 
@@ -673,6 +698,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_voices_remove.add_argument("name", help="要移除的参会人姓名")
     p_voices_remove.set_defaults(handler=_cmd_voices_remove)
+
+    p_voices_ui = voices_sub.add_parser(
+        "ui",
+        parents=[common],
+        help="启动本地团队声纹可视化标注工作台（浏览器页面）",
+    )
+    p_voices_ui.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="本地监听端口（仅绑定 127.0.0.1，默认 0 自动分配随机空闲端口）",
+    )
+    p_voices_ui.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="启动服务后不自动弹出浏览器，仅在终端输出访问地址",
+    )
+    p_voices_ui.set_defaults(handler=_cmd_voices_ui)
 
     # record
     p_rec = subparsers.add_parser(

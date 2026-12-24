@@ -220,21 +220,44 @@ class VoiceprintStore:
             raise
 
     def list_voices(self) -> list[dict[str, Any]]:
-        """列出花名册中所有已注册人名、样本数量与更新时间。"""
+        """列出花名册中所有已注册人名、样本数量、样本明细、累计时长与更新时间。"""
         data = self._load_index()
         rows: list[dict[str, Any]] = []
         for name in sorted(data["voices"].keys()):
             entry = data["voices"][name]
-            samples = entry.get("samples", [])
+            raw_samples = entry.get("samples", [])
+            samples_list = raw_samples if isinstance(raw_samples, list) else []
             emb = entry.get("embedding", [])
+            sample_files: list[str] = []
+            sample_details: list[dict[str, Any]] = []
+            total_dur = 0.0
+            for s in samples_list:
+                if isinstance(s, dict):
+                    rel_file = str(s.get("file", "") or "")
+                    dur = float(s.get("duration_sec", 0.0) or 0.0)
+                    added_at = str(s.get("added_at", "") or "")
+                else:
+                    rel_file = str(s or "")
+                    dur = 0.0
+                    added_at = ""
+                sample_files.append(rel_file)
+                if dur > 0.0:
+                    total_dur += dur
+                sample_details.append(
+                    {
+                        "file": rel_file,
+                        "filename": Path(rel_file).name if rel_file else "",
+                        "duration_sec": round(dur, 3),
+                        "added_at": added_at,
+                    }
+                )
             rows.append(
                 {
                     "name": name,
-                    "sample_count": len(samples) if isinstance(samples, list) else 0,
-                    "samples": [
-                        s.get("file", "") if isinstance(s, dict) else str(s)
-                        for s in (samples if isinstance(samples, list) else [])
-                    ],
+                    "sample_count": len(samples_list),
+                    "samples": sample_files,
+                    "sample_details": sample_details,
+                    "total_duration_sec": round(total_dur, 2),
                     "embedding_dim": len(emb) if isinstance(emb, list) else 0,
                     "updated_at": str(entry.get("updated_at", "")),
                 }
@@ -342,6 +365,128 @@ class VoiceprintStore:
             "updated_at": now_iso,
         }
 
+    def _safe_resolve_sample_path(self, rel_or_name: str) -> Path | None:
+        """安全解析样本文件路径，确保严格位于 self.samples_dir 目录内。"""
+        raw = str(rel_or_name or "").strip().replace("\\", "/")
+        if not raw or raw.startswith("/") or ":" in raw:
+            return None
+        parts = [p for p in raw.split("/") if p]
+        if not parts or ".." in parts or "." in parts:
+            return None
+        if len(parts) == 1:
+            filename = parts[0]
+        elif len(parts) == 2 and parts[0] == "samples":
+            filename = parts[1]
+        else:
+            return None
+        if not filename:
+            return None
+        samples_root = self.samples_dir.resolve()
+        candidate = (samples_root / filename).resolve()
+        if not candidate.is_relative_to(samples_root) or candidate == samples_root:
+            return None
+        return candidate
+
+    def remove_sample(self, name: str, sample_file: str) -> dict[str, Any]:
+        """删除某人的单条声纹样本并自动重算均值向量；若删除最后一条则移除该人。"""
+        clean_name = str(name or "").strip()
+        if not clean_name:
+            return {
+                "removed": False,
+                "person_removed": False,
+                "remaining_samples": 0,
+                "name": clean_name,
+            }
+
+        target_path = self._safe_resolve_sample_path(sample_file)
+        if target_path is None:
+            return {
+                "removed": False,
+                "person_removed": False,
+                "remaining_samples": 0,
+                "name": clean_name,
+            }
+        target_basename = target_path.name
+        target_rel = f"samples/{target_basename}"
+
+        data = self._load_index()
+        voices: dict[str, Any] = data["voices"]
+        entry = voices.get(clean_name)
+        if not isinstance(entry, dict):
+            return {
+                "removed": False,
+                "person_removed": False,
+                "remaining_samples": 0,
+                "name": clean_name,
+            }
+
+        raw_samples = entry.get("samples", [])
+        if not isinstance(raw_samples, list):
+            raw_samples = []
+
+        removed_idx = -1
+        for idx, item in enumerate(raw_samples):
+            rel = str(item.get("file", "") if isinstance(item, dict) else item).replace("\\", "/")
+            if rel == target_rel or Path(rel).name == target_basename:
+                removed_idx = idx
+                break
+
+        if removed_idx < 0:
+            return {
+                "removed": False,
+                "person_removed": False,
+                "remaining_samples": len(raw_samples),
+                "name": clean_name,
+            }
+
+        remaining = [item for idx, item in enumerate(raw_samples) if idx != removed_idx]
+        target_path.unlink(missing_ok=True)
+
+        if not remaining:
+            voices.pop(clean_name, None)
+            self._save_index(data)
+            return {
+                "removed": True,
+                "person_removed": True,
+                "remaining_samples": 0,
+                "name": clean_name,
+            }
+
+        vec_list: list[np.ndarray] = []
+        expected_dim: int | None = None
+        for item in remaining:
+            if not isinstance(item, dict):
+                continue
+            raw_v = item.get("embedding")
+            if isinstance(raw_v, list) and raw_v:
+                vec = _l2_normalize(raw_v)
+                if vec.size > 0 and float(np.linalg.norm(vec)) > 1e-12:
+                    if expected_dim is None:
+                        expected_dim = int(vec.size)
+                    if int(vec.size) == expected_dim:
+                        vec_list.append(vec)
+
+        if vec_list:
+            mean_vec = _l2_normalize(np.mean(np.stack(vec_list, axis=0), axis=0))
+            new_emb = [round(float(x), 6) for x in mean_vec.tolist()]
+        else:
+            existing_emb = entry.get("embedding", [])
+            new_emb = existing_emb if isinstance(existing_emb, list) else []
+
+        voices[clean_name] = {
+            "name": clean_name,
+            "samples": remaining,
+            "embedding": new_emb,
+            "updated_at": _utc_now_iso(),
+        }
+        self._save_index(data)
+        return {
+            "removed": True,
+            "person_removed": False,
+            "remaining_samples": len(remaining),
+            "name": clean_name,
+        }
+
     def remove(self, name: str) -> bool:
         """从花名册中移除指定人名及其关联 WAV 样本文件。"""
         clean_name = str(name or "").strip()
@@ -358,28 +503,49 @@ class VoiceprintStore:
             for item in samples:
                 rel_file = item.get("file", "") if isinstance(item, dict) else str(item)
                 if rel_file:
-                    sample_path = self.voices_dir / rel_file
-                    sample_path.unlink(missing_ok=True)
+                    safe_path = self._safe_resolve_sample_path(rel_file)
+                    if safe_path is not None:
+                        safe_path.unlink(missing_ok=True)
 
         self._save_index(data)
         return True
 
-    def match(
+    def verify_embedding(
         self,
         embedding: Sequence[float] | np.ndarray,
         *,
         threshold: float = 0.58,
         min_margin: float = 0.05,
-    ) -> tuple[str, float]:
-        """用纯 numpy 余弦相似度匹配花名册；需同时满足阈值与第一/二名分差要求。"""
+        top_k: int = 5,
+    ) -> dict[str, Any]:
+        """计算待测声纹向量与花名册全部人员的余弦相似度，返回 Top-K 候选项及判定原因。"""
+        thr = float(threshold)
+        margin = float(min_margin)
+        k = max(1, int(top_k))
         query = _l2_normalize(embedding)
         if query.size == 0 or float(np.linalg.norm(query)) <= 1e-12:
-            return "", 0.0
+            return {
+                "matched": False,
+                "matched_name": "",
+                "matched_score": 0.0,
+                "reason": "invalid_embedding",
+                "threshold": thr,
+                "min_margin": margin,
+                "candidates": [],
+            }
 
         data = self._load_index()
         voices: dict[str, Any] = data["voices"]
         if not voices:
-            return "", 0.0
+            return {
+                "matched": False,
+                "matched_name": "",
+                "matched_score": 0.0,
+                "reason": "empty_roster",
+                "threshold": thr,
+                "min_margin": margin,
+                "candidates": [],
+            }
 
         scored: list[tuple[float, str]] = []
         for name, entry in voices.items():
@@ -395,19 +561,73 @@ class VoiceprintStore:
             scored.append((sim, str(name)))
 
         if not scored:
-            return "", 0.0
+            return {
+                "matched": False,
+                "matched_name": "",
+                "matched_score": 0.0,
+                "reason": "empty_roster",
+                "threshold": thr,
+                "min_margin": margin,
+                "candidates": [],
+            }
 
-        scored.sort(key=lambda item: item[0], reverse=True)
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        candidates = [
+            {"name": name, "score": round(score, 4)}
+            for score, name in scored[:k]
+        ]
         best_score, best_name = scored[0]
-        if best_score < float(threshold):
-            return "", 0.0
+        if best_score < thr:
+            return {
+                "matched": False,
+                "matched_name": "",
+                "matched_score": 0.0,
+                "reason": "below_threshold",
+                "threshold": thr,
+                "min_margin": margin,
+                "candidates": candidates,
+            }
 
         if len(scored) >= 2:
             second_score = scored[1][0]
-            if (best_score - second_score) < float(min_margin):
-                return "", 0.0
+            if (best_score - second_score) < margin:
+                return {
+                    "matched": False,
+                    "matched_name": "",
+                    "matched_score": 0.0,
+                    "reason": "ambiguous_margin",
+                    "threshold": thr,
+                    "min_margin": margin,
+                    "candidates": candidates,
+                }
 
-        return best_name, round(best_score, 4)
+        return {
+            "matched": True,
+            "matched_name": best_name,
+            "matched_score": round(best_score, 4),
+            "reason": "matched",
+            "threshold": thr,
+            "min_margin": margin,
+            "candidates": candidates,
+        }
+
+    def match(
+        self,
+        embedding: Sequence[float] | np.ndarray,
+        *,
+        threshold: float = 0.58,
+        min_margin: float = 0.05,
+    ) -> tuple[str, float]:
+        """用纯 numpy 余弦相似度匹配花名册；需同时满足阈值与第一/二名分差要求。"""
+        res = self.verify_embedding(
+            embedding,
+            threshold=threshold,
+            min_margin=min_margin,
+            top_k=2,
+        )
+        if not res["matched"]:
+            return "", 0.0
+        return str(res["matched_name"]), float(res["matched_score"])
 
 
 def _compute_speaker_profile_embedding(
