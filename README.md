@@ -18,6 +18,10 @@ Windows 会议录制、多模态转写与纪要生成工具。
 
 ![切屏确认边框](docs/images/screen-highlight.png)
 
+### 团队声纹标注工作台
+
+![团队声纹标注工作台](docs/images/voice-studio.png)
+
 ## 核心工作流
 
 ```mermaid
