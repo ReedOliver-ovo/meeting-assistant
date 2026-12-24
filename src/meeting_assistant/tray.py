@@ -15,6 +15,7 @@ import tkinter as tk
 from concurrent.futures import Future, ThreadPoolExecutor
 from ctypes import wintypes
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal
 
@@ -660,8 +661,11 @@ class Win32HotkeyManager:
             thread.join(timeout=3.0)
 
 
-def create_tray_icon_image(state: TrayIconState) -> Image.Image:
-    """使用 Pillow 4x 超采样动态绘制系统托盘状态图标（64x64 RGBA）。"""
+_TRAY_APP_ICON_PATH = Path(__file__).resolve().parent / "assets" / "app-icon.png"
+
+
+def _render_fallback_tray_icon(state: TrayIconState) -> Image.Image:
+    """资产缺失或读取异常时的原有 Pillow 4x 超采样几何圆点回退绘制（64x64 RGBA）。"""
     hi = 256
     img = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
@@ -691,6 +695,94 @@ def create_tray_icon_image(state: TrayIconState) -> Image.Image:
         draw.ellipse((98, 98, hi - 98, hi - 98), fill=(148, 163, 184, 220))
 
     return img.resize((64, 64), Image.Resampling.LANCZOS)
+
+
+@lru_cache(maxsize=16)
+def _render_tray_icon_cached(
+    state: TrayIconState,
+    icon_path_str: str,
+    mtime_ns: int,
+) -> Image.Image:
+    """加载方案 A 应用图标底图并在 256x256 画布上叠加右下角高对比状态角标。"""
+    if mtime_ns < 0:
+        return _render_fallback_tray_icon(state)
+
+    hi = 256
+    target = 248
+    try:
+        with Image.open(icon_path_str) as raw_icon:
+            base = raw_icon.convert("RGBA")
+        bbox = base.getbbox()
+        if bbox is not None:
+            base = base.crop(bbox)
+        w, h = base.size
+        if w <= 0 or h <= 0:
+            return _render_fallback_tray_icon(state)
+        if w == h:
+            resized = base.resize((target, target), Image.Resampling.LANCZOS)
+        else:
+            scale = target / max(w, h)
+            resized = base.resize(
+                (max(1, round(w * scale)), max(1, round(h * scale))),
+                Image.Resampling.LANCZOS,
+            )
+    except Exception:
+        return _render_fallback_tray_icon(state)
+
+    canvas = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+    canvas.paste(
+        resized,
+        ((hi - resized.width) // 2, (hi - resized.height) // 2),
+        resized,
+    )
+
+    if state != "idle":
+        # 通过 alpha_composite 正确合成半透明白环与微光，避免在 RGBA 画布上覆写 alpha 挖洞
+        ring_layer = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+        ImageDraw.Draw(ring_layer).ellipse((132, 132, 252, 252), fill=(255, 255, 255, 245))
+        canvas = Image.alpha_composite(canvas, ring_layer)
+
+        badge_layer = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(badge_layer)
+        inner_box = (141, 141, 243, 243)
+
+        if state == "recording":
+            draw.ellipse(inner_box, fill=(239, 68, 68, 255))
+            canvas = Image.alpha_composite(canvas, badge_layer)
+            glow_layer = Image.new("RGBA", (hi, hi), (0, 0, 0, 0))
+            ImageDraw.Draw(glow_layer).ellipse((168, 168, 216, 216), fill=(255, 255, 255, 90))
+            canvas = Image.alpha_composite(canvas, glow_layer)
+        else:
+            if state == "paused":
+                draw.ellipse(inner_box, fill=(245, 158, 11, 255))
+                draw.rounded_rectangle((171, 164, 186, 220), radius=5, fill=(255, 255, 255, 255))
+                draw.rounded_rectangle((198, 164, 213, 220), radius=5, fill=(255, 255, 255, 255))
+            elif state in ("transcribing", "self_test"):
+                draw.ellipse(inner_box, fill=(59, 130, 246, 255))
+                draw.ellipse((163, 163, 221, 221), outline=(255, 255, 255, 255), width=12)
+            elif state == "done":
+                draw.ellipse(inner_box, fill=(16, 185, 129, 255))
+                check_pts = [(165, 194), (184, 213), (221, 173)]
+                draw.line(check_pts, fill=(255, 255, 255, 255), width=14, joint="curve")
+                for cx, cy in (check_pts[0], check_pts[-1]):
+                    draw.ellipse((cx - 7, cy - 7, cx + 7, cy + 7), fill=(255, 255, 255, 255))
+            elif state == "error":
+                draw.ellipse(inner_box, fill=(220, 38, 38, 255))
+                draw.rounded_rectangle((184, 160, 200, 202), radius=7, fill=(255, 255, 255, 255))
+                draw.ellipse((184, 210, 200, 226), fill=(255, 255, 255, 255))
+            canvas = Image.alpha_composite(canvas, badge_layer)
+
+    return canvas.resize((64, 64), Image.Resampling.LANCZOS)
+
+
+def create_tray_icon_image(state: TrayIconState) -> Image.Image:
+    """使用方案 A 底图与右下角状态角标生成系统托盘状态图标（64x64 RGBA）。"""
+    icon_path = _TRAY_APP_ICON_PATH
+    try:
+        mtime_ns = icon_path.stat().st_mtime_ns if icon_path.is_file() else -1
+    except OSError:
+        mtime_ns = -1
+    return _render_tray_icon_cached(state, str(icon_path), mtime_ns).copy()
 
 
 class MeetingTrayApp:

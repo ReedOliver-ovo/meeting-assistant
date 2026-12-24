@@ -27,6 +27,9 @@ meeting-assistant = "meeting_assistant.cli:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/meeting_assistant"]
 
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "hatch_build.py"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import ssl
@@ -1874,8 +1875,9 @@ def parse(chunk: bytes) -> int:
         assert "&lt;script&gt;alert('xss')&lt;/script&gt;" in html_out
         assert "<img src=x onerror=alert(1)>" not in html_out
         assert "&lt;img src=x onerror=alert(1)&gt;" in html_out
+        body_lower = html_out.split("<body>", 1)[1].lower()
         assert "href=\"javascript:" not in html_out.lower()
-        assert "href=\"data:" not in html_out.lower()
+        assert "href=\"data:" not in body_lower
         assert 'href="https://docs.example.com/arch"' in html_out
         assert 'rel="noopener noreferrer"' in html_out
 
@@ -2167,3 +2169,46 @@ def parse(chunk: bytes) -> int:
         assert rc_min_pub == 0
         out_min_pub = capsys.readouterr().out
         assert "在线分享链接：https://notes.example.com/m/" in out_min_pub
+
+
+def test_app_icon_assets_launcher_and_minutes_html_favicon() -> None:
+    """校验应用图标资产、原生引导器文件存在性以及会议纪要 HTML 内嵌 Favicon 一致性。"""
+    assets_dir = PROJECT_ROOT / "src" / "meeting_assistant" / "assets"
+    app_png = assets_dir / "app-icon.png"
+    favicon_png = assets_dir / "favicon-64.png"
+    app_ico = assets_dir / "app-icon.ico"
+
+    assert app_png.is_file()
+    assert favicon_png.is_file()
+    assert app_ico.is_file()
+
+    with Image.open(app_png) as im_png:
+        assert im_png.size == (512, 512)
+        assert im_png.mode == "RGBA"
+
+    with Image.open(favicon_png) as im_fav:
+        assert im_fav.size == (64, 64)
+        assert im_fav.mode == "RGBA"
+
+    ico_bytes = app_ico.read_bytes()
+    reserved, ico_type, count = struct.unpack_from("<HHH", ico_bytes, 0)
+    assert (reserved, ico_type) == (0, 1)
+    ico_dims: set[int] = set()
+    for idx in range(count):
+        width, height = struct.unpack_from("<BB", ico_bytes, 6 + idx * 16)
+        rw = 256 if width == 0 else width
+        rh = 256 if height == 0 else height
+        assert rw == rh
+        ico_dims.add(rw)
+    assert ico_dims == {16, 24, 32, 48, 64, 128, 256}
+
+    launcher_cs = PROJECT_ROOT / "launcher" / "MeetingAssistant.cs"
+    setup_ps1 = PROJECT_ROOT / "scripts" / "setup-launcher.ps1"
+    assert launcher_cs.is_file()
+    assert setup_ps1.is_file()
+    assert setup_ps1.read_bytes().startswith(b"\xef\xbb\xbf")
+
+    expected_b64 = base64.b64encode(favicon_png.read_bytes()).decode("ascii")
+    expected_link = f'<link rel="icon" type="image/png" href="data:image/png;base64,{expected_b64}" />'
+    html_out, _ = render_minutes_markdown_to_html("# 图标测试\n\n## 一、会议主题\n校验 Favicon。\n")
+    assert expected_link in html_out

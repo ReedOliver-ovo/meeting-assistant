@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import importlib.util
+import os
+import shutil
+import sys
 import threading
 import time
 import tkinter as tk
@@ -36,6 +40,7 @@ from meeting_assistant.recorder import (
     PendingFinalization,
     process_pending_recording,
 )
+import meeting_assistant.tray as tray_mod
 from meeting_assistant.tray import (
     MOD_ALT,
     MOD_CONTROL,
@@ -120,10 +125,49 @@ class TestHotkeyParsing:
             parse_hotkey(bad_hotkey)
 
     def test_tray_icon_images_generated_for_all_states(self) -> None:
+        all_states = ("idle", "recording", "paused", "transcribing", "done", "error", "self_test")
+        rendered: dict[str, Image.Image] = {}
+        for st in all_states:
+            img = create_tray_icon_image(st)  # type: ignore[arg-type]
+            assert img.size == (64, 64)
+            assert img.mode == "RGBA"
+            rendered[st] = img
+
+        # idle 使用方案 A 新图标：麦克风主体中心 (32, 28) 呈现高亮纯白
+        r, g, b, a = rendered["idle"].getpixel((32, 28))
+        assert (r, g, b) >= (240, 240, 240)
+        assert a >= 240
+
+        # idle 与各主要状态图标像素数据互不相同，且角标之间可区分
+        distinct_states = ("idle", "recording", "paused", "transcribing", "done", "error")
+        payloads = {st: rendered[st].tobytes() for st in distinct_states}
+        assert len(set(payloads.values())) == len(distinct_states)
+
+        # recording 右下角微光中心经 alpha_composite 合成，必须保持不透明红调而非半透挖洞
+        rec_r, rec_g, rec_b, rec_a = rendered["recording"].getpixel((48, 48))
+        assert rec_a == 255
+        assert rec_r > rec_g and rec_r > rec_b
+
+        # 返回副本不污染内部缓存
+        rendered["idle"].putpixel((32, 28), (0, 0, 0, 255))
+        fresh_idle = create_tray_icon_image("idle")
+        assert fresh_idle.getpixel((32, 28))[:3] >= (240, 240, 240)
+
+    def test_tray_icon_fallback_when_asset_missing(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        missing = tmp_path / "nonexistent-app-icon.png"
+        monkeypatch.setattr(tray_mod, "_TRAY_APP_ICON_PATH", missing)
         for st in ("idle", "recording", "paused", "transcribing", "done", "error", "self_test"):
             img = create_tray_icon_image(st)  # type: ignore[arg-type]
             assert img.size == (64, 64)
             assert img.mode == "RGBA"
+
+        # 回退版待机图标为深灰/浅灰几何圆环，中心非纯白
+        r, g, b, _ = create_tray_icon_image("idle").getpixel((32, 28))
+        assert (r, g, b) < (220, 220, 220)
 
 
 class TestDriftCompensatedClockAndSilencePadding:
@@ -913,12 +957,100 @@ def use_shared_tk(shared_tk_root: tk.Tk, monkeypatch: pytest.MonkeyPatch) -> tk.
     return shared_tk_root
 
 
+def _load_hatch_build_module() -> Any:
+    root = Path(__file__).resolve().parent.parent
+    spec = importlib.util.spec_from_file_location("meeting_assistant_hatch_build", root / "hatch_build.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 class TestTrayStartupUX:
-    def test_start_tray_vbs_is_pure_7bit_ascii(self) -> None:
-        vbs_path = Path(__file__).resolve().parent.parent / "start-tray.vbs"
-        raw = vbs_path.read_bytes()
-        assert raw, "start-tray.vbs 不应为空"
-        assert all(byte < 128 for byte in raw), "start-tray.vbs 必须为 100% 纯 7-bit ASCII"
+    def test_launcher_build_hook_registered_and_vbs_removed(self) -> None:
+        project_root = Path(__file__).resolve().parent.parent
+        assert not list(project_root.glob("*.vbs"))
+        assert (project_root / "hatch_build.py").is_file()
+        pyproject_text = (project_root / "pyproject.toml").read_text(encoding="utf-8")
+        assert "[tool.hatch.build.targets.wheel.hooks.custom]" in pyproject_text
+        assert 'path = "hatch_build.py"' in pyproject_text
+
+    def test_custom_build_hook_only_triggers_on_editable(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        hb = _load_hatch_build_module()
+        called: list[Path] = []
+        monkeypatch.setattr(hb, "build_windows_launcher", lambda root, **kw: called.append(root))
+
+        hook = hb.CustomBuildHook(str(tmp_path))
+        hook.initialize("standard", {})
+        assert called == []
+
+        hook.initialize("editable", {})
+        assert called == [tmp_path]
+
+    def test_build_windows_launcher_skips_on_non_win32(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        hb = _load_hatch_build_module()
+        monkeypatch.setattr(hb.sys, "platform", "linux")
+        assert hb.build_windows_launcher(tmp_path) is None
+
+    def test_build_windows_launcher_incremental_skip_and_missing_csc(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        hb = _load_hatch_build_module()
+        cs_path = tmp_path / "launcher" / "MeetingAssistant.cs"
+        icon_path = tmp_path / "src" / "meeting_assistant" / "assets" / "app-icon.ico"
+        exe_path = tmp_path / "MeetingAssistant.exe"
+        cs_path.parent.mkdir(parents=True, exist_ok=True)
+        icon_path.parent.mkdir(parents=True, exist_ok=True)
+        cs_path.write_text("// stub", encoding="utf-8")
+        icon_path.write_bytes(b"ico")
+        exe_path.write_bytes(b"exe")
+
+        # 使目标 exe 的 mtime 不早于源码与图标 -> 跳过重编
+        now_ns = time.time_ns()
+        os.utime(cs_path, ns=(now_ns - 2_000_000_000, now_ns - 2_000_000_000))
+        os.utime(icon_path, ns=(now_ns - 1_000_000_000, now_ns - 1_000_000_000))
+        os.utime(exe_path, ns=(now_ns, now_ns))
+
+        def _unexpected_run(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("增量未变更时不应调用 subprocess.run")
+
+        monkeypatch.setattr(hb.subprocess, "run", _unexpected_run)
+        assert hb.build_windows_launcher(tmp_path) == exe_path
+
+        # 缺少 csc.exe 时打印中文提示并优雅返回 None 不抛异常
+        monkeypatch.setattr(hb, "_find_csc_exe", lambda: None)
+        assert hb.build_windows_launcher(tmp_path, force=True) is None
+        assert "csc.exe" in capsys.readouterr().err
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows 原生启动器实机编译验证")
+    def test_build_windows_launcher_compiles_real_exe_in_tmp_path(self, tmp_path: Path) -> None:
+        hb = _load_hatch_build_module()
+        project_root = Path(__file__).resolve().parent.parent
+        dst_cs = tmp_path / "launcher" / "MeetingAssistant.cs"
+        dst_ico = tmp_path / "src" / "meeting_assistant" / "assets" / "app-icon.ico"
+        dst_cs.parent.mkdir(parents=True, exist_ok=True)
+        dst_ico.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(project_root / "launcher" / "MeetingAssistant.cs", dst_cs)
+        shutil.copyfile(
+            project_root / "src" / "meeting_assistant" / "assets" / "app-icon.ico",
+            dst_ico,
+        )
+
+        out_exe = hb.build_windows_launcher(tmp_path)
+        assert out_exe == tmp_path / "MeetingAssistant.exe"
+        assert out_exe.is_file()
+        assert out_exe.stat().st_size > 4096
 
     def test_single_instance_mutex_blocks_second_instance_cleanly(
         self, monkeypatch: pytest.MonkeyPatch

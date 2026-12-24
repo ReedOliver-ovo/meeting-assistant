@@ -10,6 +10,7 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -481,6 +482,16 @@ def _parse_document_structure(
     return title, meta_items, preamble_md, section_pairs
 
 
+@lru_cache(maxsize=1)
+def _load_favicon_data_uri() -> str:
+    """读取内嵌网页图标并编码为 PNG Data URI（文件缺失时返回空串）。"""
+    icon_path = Path(__file__).resolve().parent / "assets" / "favicon-64.png"
+    if not icon_path.is_file():
+        return ""
+    b64 = base64.b64encode(icon_path.read_bytes()).decode("ascii")
+    return f"data:image/png;base64,{b64}"
+
+
 def _encode_mark_frame_data_uri(
     frame_path: Path,
     *,
@@ -943,6 +954,12 @@ def render_minutes_markdown_to_html(
         .replace("&", "\\u0026")
     )
     safe_title = html.escape(title)
+    favicon_uri = _load_favicon_data_uri()
+    favicon_link = (
+        f'\n<link rel="icon" type="image/png" href="{favicon_uri}" />'
+        if favicon_uri
+        else ""
+    )
 
     page_html = f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -950,7 +967,7 @@ def render_minutes_markdown_to_html(
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <meta name="robots" content="noindex, nofollow, noarchive" />
-<title>{safe_title} · Meeting Notes</title>
+<title>{safe_title} · Meeting Notes</title>{favicon_link}
 <style>{STANDALONE_CSS}</style>
 </head>
 <body>

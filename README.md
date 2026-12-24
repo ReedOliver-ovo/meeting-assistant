@@ -49,6 +49,8 @@ python -m venv .venv
 .venv\Scripts\pip install -e .
 ```
 
+在 Windows 下执行 `.venv\Scripts\pip install -e .` 时会自动在项目根目录编译生成带应用图标、无黑框的启动器 `MeetingAssistant.exe`。
+
 ### 3. 初始化配置
 
 ```powershell
@@ -60,7 +62,7 @@ copy .env.example .env
 
 ### 4. 启动使用
 
-- 双击根目录下的 `start-tray.vbs` 无黑框后台启动悬浮操作条与系统托盘。
+- 直接双击根目录下的 `MeetingAssistant.exe` 无黑框后台启动悬浮操作条与系统托盘（可右键固定到 Win11 任务栏或开始菜单，或运行 `powershell -ExecutionPolicy Bypass -File scripts/setup-launcher.ps1` 一键创建桌面快捷方式）。
 - 排查问题时改用 `start-tray.bat` 带控制台启动，直接查看日志输出。
 
 ## 核心工作流

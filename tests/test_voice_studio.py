@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import shutil
@@ -679,3 +680,18 @@ def test_tray_voice_studio_button_and_lazy_start(
         assert studio_ref.is_running is False
     finally:
         app._shutdown()
+
+
+def test_voice_studio_html_favicon_matches_asset() -> None:
+    """校验 voice_studio.html 内嵌 Favicon 与 favicon-64.png 完全一致。"""
+    assets_dir = Path(vs_mod.__file__).resolve().parent / "assets"
+    favicon_png = assets_dir / "favicon-64.png"
+    html_path = assets_dir / "voice_studio.html"
+
+    assert favicon_png.is_file()
+    assert html_path.is_file()
+
+    expected_b64 = base64.b64encode(favicon_png.read_bytes()).decode("ascii")
+    expected_tag = f'<link rel="icon" type="image/png" href="data:image/png;base64,{expected_b64}">'
+    html_text = html_path.read_text(encoding="utf-8")
+    assert expected_tag in html_text
