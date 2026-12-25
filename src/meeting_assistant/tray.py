@@ -60,11 +60,9 @@ PM_NOREMOVE = 0x0000
 
 # Win32 单实例、窗口隐身与虚拟屏常量
 ERROR_ALREADY_EXISTS = 183
-MB_YESNO = 0x00000004
+MB_OK = 0x00000000
 MB_ICONWARNING = 0x00000030
 MB_ICONINFORMATION = 0x00000040
-MB_DEFBUTTON2 = 0x00000100
-IDYES = 6
 EVENT_MODIFY_STATE = 0x0002
 WAIT_OBJECT_0 = 0x00000000
 
@@ -1058,6 +1056,7 @@ class MeetingTrayApp:
         root.attributes("-alpha", 0.92)
         root.configure(bg="#3F3F46")
         root.resizable(False, False)
+        root.protocol("WM_DELETE_WINDOW", lambda: self._enqueue("quit"))
 
         container = tk.Frame(root, bg="#18181B", padx=10, pady=6)
         container.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
@@ -1296,6 +1295,7 @@ class MeetingTrayApp:
             command=lambda: self._enqueue("quit"),
             bg="#27272A",
             fg="#FCA5A5",
+            disabledforeground="#71717A",
             activebackground="#7F1D1D",
             activeforeground="#FFFFFF",
             relief=tk.FLAT,
@@ -1562,6 +1562,11 @@ class MeetingTrayApp:
                 return f"继续录制 ({hk_pause})"
             return f"暂停录制 ({hk_pause})"
 
+        def _quit_label(_item: Any) -> str:
+            if self._can_quit():
+                return "退出托盘助手"
+            return "退出托盘助手（录制/处理中不可退出）"
+
         return pystray.Menu(
             pystray.MenuItem(
                 "显示 / 隐藏操作条",
@@ -1600,8 +1605,9 @@ class MeetingTrayApp:
             ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
-                "退出托盘助手",
+                _quit_label,
                 lambda icon, item: self._enqueue("quit"),
+                enabled=lambda item: self._can_quit(),
             ),
         )
 
@@ -1672,6 +1678,71 @@ class MeetingTrayApp:
                 else None
             )
             return (len(active_copies), active_copies, last_copy)
+
+    @staticmethod
+    def _format_active_bg_stages(active_jobs: list[BackgroundJob]) -> str:
+        """将后台活跃任务的阶段格式化为去重保序的中文摘要。"""
+        stage_labels = {
+            "queued": "排队中",
+            "encoding": "压码中",
+            "transcribing": "转写中",
+            "generating_minutes": "生成纪要中",
+            "triggering": "推送中",
+        }
+        seen: set[str] = set()
+        ordered: list[str] = []
+        for job in active_jobs:
+            text = stage_labels.get(job.stage, "处理中")
+            if text not in seen:
+                seen.add(text)
+                ordered.append(text)
+        return "、".join(ordered) if ordered else "处理中"
+
+    def _get_quit_block_reason(self) -> str | None:
+        """统一忙态退出守卫：会议录制/暂停或后台处理中返回中文阻拦原因，否则返回 None。"""
+        bg_count, active_jobs, _ = self._snapshot_bg_state()
+        recording_active = self._state in ("recording", "paused")
+        stage_summary = self._format_active_bg_stages(active_jobs) if bg_count > 0 else ""
+
+        if recording_active and bg_count > 0:
+            rec_desc = (
+                "当前正在录制会议"
+                if self._state == "recording"
+                else "当前会议录制已暂停（尚未结束）"
+            )
+            return (
+                f"{rec_desc}，且后台还有 {bg_count} 场会议正在处理（{stage_summary}）。\n"
+                "请先结束录制并等待后台处理全部完成后再退出。"
+            )
+        if recording_active:
+            if self._state == "recording":
+                return (
+                    "当前正在录制会议，录制期间禁止退出。\n"
+                    "请先点击「结束」停止录制，并等待后台处理完成后再退出。"
+                )
+            return (
+                "当前会议录制已暂停但尚未结束，期间禁止退出。\n"
+                "请先点击「结束」停止录制，并等待后台处理完成后再退出。"
+            )
+        if bg_count > 0:
+            return (
+                f"后台还有 {bg_count} 场会议正在处理（{stage_summary}），处理期间禁止退出。\n"
+                "请等待全部处理完成后再退出。"
+            )
+        return None
+
+    def _can_quit(self) -> bool:
+        """当前是否允许安全退出。"""
+        return self._get_quit_block_reason() is None
+
+    def _update_quit_button_state(self) -> None:
+        """同步展开面板「✕ 退出」按钮的可用态与指针样式。"""
+        if self._btn_quit is None:
+            return
+        if self._can_quit():
+            self._btn_quit.configure(state=tk.NORMAL, cursor="hand2")
+        else:
+            self._btn_quit.configure(state=tk.DISABLED, cursor="")
 
     def _set_banner(
         self,
@@ -1970,6 +2041,7 @@ class MeetingTrayApp:
             self._stats_label.configure(text=f"帧: {frames}  标: {marks}")
 
         self._render_bg_status_label()
+        self._update_quit_button_state()
 
     def _render_overlay(self) -> None:
         if (
@@ -1989,6 +2061,7 @@ class MeetingTrayApp:
             self._root.withdraw()
             self._exclude_from_capture_applied = False
             self._render_bg_status_label()
+            self._update_quit_button_state()
             return
 
         now = time.monotonic()
@@ -2095,6 +2168,7 @@ class MeetingTrayApp:
 
         self._sync_action_buttons(desired_buttons)
         self._render_bg_status_label()
+        self._update_quit_button_state()
 
         show_panel = bool(self._expanded and allow_panel)
         if show_panel:
@@ -2189,10 +2263,10 @@ class MeetingTrayApp:
                 self._bg_last_finished = job
             self._enqueue("bg_job_update", (job.job_id, "failed", safe_err))
 
-    def _confirm_quit_with_pending(self, pending_count: int) -> bool:
-        """后台仍有未完成封装/转写任务时弹出二次确认框；返回 True 才继续退出。"""
+    def _show_quit_blocked_notice(self, reason: str) -> None:
+        """在禁止退出期间弹出纯提示警告框（无强退选项）。"""
         if os.name != "nt":
-            return True
+            return
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         user32.MessageBoxW.argtypes = [
             wintypes.HWND,
@@ -2201,20 +2275,12 @@ class MeetingTrayApp:
             wintypes.UINT,
         ]
         user32.MessageBoxW.restype = ctypes.c_int
-        msg = (
-            f"后台还有 {pending_count} 场会议正在封装或转写。"
-            "现在退出会中断当前转写（原始录音与截图已安全落盘，后续可用 transcribe 命令续跑）。"
-            "确定要立即退出吗？"
+        user32.MessageBoxW(
+            0,
+            reason,
+            "Meeting Assistant",
+            MB_OK | MB_ICONWARNING,
         )
-        res = int(
-            user32.MessageBoxW(
-                0,
-                msg,
-                "Meeting Assistant",
-                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-            )
-        )
-        return res == IDYES
 
     def _start_recording_now(self, title: str = "") -> None:
         if self._state in ("recording", "paused"):
@@ -2460,9 +2526,10 @@ class MeetingTrayApp:
             self._render_overlay()
         elif event_name == "quit":
             if not self.self_test:
-                bg_count, _, _ = self._snapshot_bg_state()
-                if bg_count > 0 and not self._confirm_quit_with_pending(bg_count):
-                    print(f"[tray] 已取消退出：后台仍有 {bg_count} 场会议整理中。")
+                block_reason = self._get_quit_block_reason()
+                if block_reason is not None:
+                    print(f"[tray] 已阻止退出：{block_reason}")
+                    self._show_quit_blocked_notice(block_reason)
                     return
             self._shutdown()
 

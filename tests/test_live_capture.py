@@ -2268,7 +2268,7 @@ class TestTwoPhaseAudioAndBackgroundQueue:
         finally:
             app_none._shutdown()
 
-    def test_quit_confirmation_guard_when_background_jobs_active(
+    def test_strict_quit_protection_during_recording_and_background_processing(
         self, use_shared_tk: tk.Tk, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import meeting_assistant.tray as tray_mod
@@ -2276,35 +2276,174 @@ class TestTwoPhaseAudioAndBackgroundQueue:
         monkeypatch.setattr(tray_mod, "apply_exclude_from_capture", lambda _r, e: bool(e))
 
         app = MeetingTrayApp(AppConfig(paths=PathsConfig(records_root=tmp_path)))
-        confirm_calls: list[int] = []
-        allow_quit = {"value": False}
+        blocked_notices: list[str] = []
+        monkeypatch.setattr(app, "_show_quit_blocked_notice", blocked_notices.append)
 
-        def _fake_confirm(pending_count: int) -> bool:
-            confirm_calls.append(pending_count)
-            return allow_quit["value"]
-
-        monkeypatch.setattr(app, "_confirm_quit_with_pending", _fake_confirm)
+        def _quit_menu_item(target_app: MeetingTrayApp) -> Any:
+            menu = target_app._build_tray_menu()
+            return menu.items[-1]
 
         try:
             app._build_overlay_ui()
+            assert app._root is not None
+            assert app._btn_quit is not None
+            assert str(app._btn_quit.cget("disabledforeground")) == "#71717A"
+
+            # 1) recording 与 paused 状态：禁止退出、按钮禁用、托盘菜单禁用且文案更新
+            for state, expected_keyword in (("recording", "正在录制"), ("paused", "已暂停")):
+                app._set_state(state)  # type: ignore[arg-type]
+                reason = app._get_quit_block_reason()
+                assert app._can_quit() is False
+                assert reason is not None
+                assert expected_keyword in reason
+                assert str(app._btn_quit.cget("state")) == "disabled"
+                assert str(app._btn_quit.cget("cursor")) == ""
+
+                quit_item = _quit_menu_item(app)
+                assert quit_item.enabled is False
+                assert quit_item.text == "退出托盘助手（录制/处理中不可退出）"
+
+                blocked_notices.clear()
+                app._handle_event("quit", None)
+                assert blocked_notices == [reason]
+                assert app._shutting_down is False
+
+            # 2) 后台 5 个进行中阶段逐一验证：均禁止退出
+            app._set_state("idle")
+            stage_cases: tuple[tuple[tray_mod.BackgroundStage, str], ...] = (
+                ("queued", "排队中"),
+                ("encoding", "压码中"),
+                ("transcribing", "转写中"),
+                ("generating_minutes", "生成纪要中"),
+                ("triggering", "推送中"),
+            )
+            for stage, stage_label in stage_cases:
+                with app._bg_jobs_lock:
+                    app._bg_active_jobs.clear()
+                    app._bg_active_jobs[1] = tray_mod.BackgroundJob(
+                        job_id=1,
+                        meeting_id="2026-01-15_10-00-00",
+                        label="测试会议",
+                        bundle_dir=tmp_path / "2026-01-15_10-00-00",
+                        stage=stage,
+                    )
+                app._render_overlay()
+
+                reason = app._get_quit_block_reason()
+                assert app._can_quit() is False
+                assert reason is not None
+                assert "1 场会议" in reason
+                assert stage_label in reason
+                assert str(app._btn_quit.cget("state")) == "disabled"
+                assert str(app._btn_quit.cget("cursor")) == ""
+
+                quit_item = _quit_menu_item(app)
+                assert quit_item.enabled is False
+                assert quit_item.text == "退出托盘助手（录制/处理中不可退出）"
+
+                blocked_notices.clear()
+                app._handle_event("quit", None)
+                assert blocked_notices == [reason]
+                assert app._shutting_down is False
+
+            # 3) 录制 + 后台并发同时活跃：提示包含双边信息并阻止退出（阶段去重保序）
             with app._bg_jobs_lock:
+                app._bg_active_jobs.clear()
                 app._bg_active_jobs[1] = tray_mod.BackgroundJob(
                     job_id=1,
                     meeting_id="2026-01-15_10-00-00",
-                    label="测试会议",
+                    label="会议A",
                     bundle_dir=tmp_path / "2026-01-15_10-00-00",
+                    stage="encoding",
+                )
+                app._bg_active_jobs[2] = tray_mod.BackgroundJob(
+                    job_id=2,
+                    meeting_id="2026-01-15_10-30-00",
+                    label="会议B",
+                    bundle_dir=tmp_path / "2026-01-15_10-30-00",
                     stage="transcribing",
                 )
-
-            # 1) 用户选“否” -> 取消退出，程序继续运行
+                app._bg_active_jobs[3] = tray_mod.BackgroundJob(
+                    job_id=3,
+                    meeting_id="2026-01-15_11-00-00",
+                    label="会议C",
+                    bundle_dir=tmp_path / "2026-01-15_11-00-00",
+                    stage="encoding",
+                )
+            app._set_state("recording")
+            both_reason = app._get_quit_block_reason()
+            assert app._can_quit() is False
+            assert both_reason is not None
+            assert "正在录制" in both_reason
+            assert "3 场会议" in both_reason
+            assert "压码中、转写中" in both_reason
+            blocked_notices.clear()
             app._handle_event("quit", None)
-            assert confirm_calls == [1]
+            assert blocked_notices == [both_reason]
             assert app._shutting_down is False
 
-            # 2) 用户选“是” -> 正常退出
-            allow_quit["value"] = True
+            # 4) WM_DELETE_WINDOW 协议回调触发入队 quit 且在忙时不会关闭程序
+            wm_delete_cb = app._root.protocol("WM_DELETE_WINDOW")
+            assert wm_delete_cb
+            while not app._events.empty():
+                app._events.get_nowait()
+            blocked_notices.clear()
+            app._root.tk.call(wm_delete_cb)
+            queued_event, queued_payload = app._events.get_nowait()
+            assert queued_event == "quit"
+            app._handle_event(queued_event, queued_payload)
+            assert blocked_notices == [both_reason]
+            assert app._shutting_down is False
+
+            # 5) 全部任务清空且回到 idle 后：按钮与托盘菜单恢复可用，执行 quit 正常退出
+            with app._bg_jobs_lock:
+                app._bg_active_jobs.clear()
+            app._set_state("idle")
+            assert app._can_quit() is True
+            assert app._get_quit_block_reason() is None
+            assert str(app._btn_quit.cget("state")) == "normal"
+            assert str(app._btn_quit.cget("cursor")) == "hand2"
+
+            quit_item_idle = _quit_menu_item(app)
+            assert quit_item_idle.enabled is True
+            assert quit_item_idle.text == "退出托盘助手"
+
+            blocked_notices.clear()
             app._handle_event("quit", None)
-            assert confirm_calls == [1, 1]
+            assert blocked_notices == []
+            assert app._shutting_down is True
+        finally:
+            app._shutdown()
+
+    def test_self_test_mode_still_allows_quit_when_busy(
+        self, use_shared_tk: tk.Tk, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import meeting_assistant.tray as tray_mod
+
+        monkeypatch.setattr(tray_mod, "apply_exclude_from_capture", lambda _r, e: bool(e))
+
+        app = MeetingTrayApp(
+            AppConfig(paths=PathsConfig(records_root=tmp_path)),
+            self_test=True,
+        )
+        blocked_notices: list[str] = []
+        monkeypatch.setattr(app, "_show_quit_blocked_notice", blocked_notices.append)
+
+        try:
+            app._build_overlay_ui()
+            app._state = "recording"
+            with app._bg_jobs_lock:
+                app._bg_active_jobs[1] = tray_mod.BackgroundJob(
+                    job_id=1,
+                    meeting_id="2026-01-15_12-00-00",
+                    label="自检忙态",
+                    bundle_dir=tmp_path / "2026-01-15_12-00-00",
+                    stage="generating_minutes",
+                )
+
+            assert app._can_quit() is False
+            app._handle_event("quit", None)
+            assert blocked_notices == []
             assert app._shutting_down is True
         finally:
             app._shutdown()
