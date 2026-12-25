@@ -2171,7 +2171,9 @@ def parse(chunk: bytes) -> int:
         assert "在线分享链接：https://notes.example.com/m/" in out_min_pub
 
 
-def test_app_icon_assets_launcher_and_minutes_html_favicon() -> None:
+def test_app_icon_assets_launcher_and_minutes_html_favicon(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """校验应用图标资产、原生引导器文件存在性以及会议纪要 HTML 内嵌 Favicon 一致性。"""
     assets_dir = PROJECT_ROOT / "src" / "meeting_assistant" / "assets"
     app_png = assets_dir / "app-icon.png"
@@ -2210,5 +2212,13 @@ def test_app_icon_assets_launcher_and_minutes_html_favicon() -> None:
 
     expected_b64 = base64.b64encode(favicon_png.read_bytes()).decode("ascii")
     expected_link = f'<link rel="icon" type="image/png" href="data:image/png;base64,{expected_b64}" />'
+    expected_brand_icon = f'<img class="brand-icon" src="data:image/png;base64,{expected_b64}"'
     html_out, _ = render_minutes_markdown_to_html("# 图标测试\n\n## 一、会议主题\n校验 Favicon。\n")
     assert expected_link in html_out
+    assert expected_brand_icon in html_out
+    assert '<span class="brand-dot"' not in html_out
+
+    monkeypatch.setattr(html_renderer_mod, "_load_favicon_data_uri", lambda: "")
+    fallback_html_out, _ = render_minutes_markdown_to_html("# 图标测试\n\n## 一、会议主题\n校验回退。\n")
+    assert '<span class="brand-dot"' in fallback_html_out
+    assert '<img class="brand-icon"' not in fallback_html_out

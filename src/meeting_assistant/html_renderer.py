@@ -685,6 +685,13 @@ hr { border: none; border-top: 1px solid var(--border); margin: 22px 0; }
   background: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
+.brand-icon {
+  width: 22px;
+  height: 22px;
+  display: block;
+  flex-shrink: 0;
+  object-fit: contain;
+}
 .nav-pills {
   display: flex;
   align-items: center;
@@ -960,6 +967,11 @@ def render_minutes_markdown_to_html(
         if favicon_uri
         else ""
     )
+    brand_mark = (
+        f'<img class="brand-icon" src="{favicon_uri}" alt="" width="22" height="22" aria-hidden="true" />'
+        if favicon_uri
+        else '<span class="brand-dot" aria-hidden="true"></span>'
+    )
 
     page_html = f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -973,7 +985,7 @@ def render_minutes_markdown_to_html(
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <div class="brand"><span class="brand-dot"></span>Meeting Notes</div>
+      <div class="brand">{brand_mark}Meeting Notes</div>
       <nav class="nav-pills">{"".join(nav_pills)}</nav>
       <div class="actions">
         <button class="btn" id="btn-copy" type="button">复制 Markdown</button>

@@ -693,5 +693,8 @@ def test_voice_studio_html_favicon_matches_asset() -> None:
 
     expected_b64 = base64.b64encode(favicon_png.read_bytes()).decode("ascii")
     expected_tag = f'<link rel="icon" type="image/png" href="data:image/png;base64,{expected_b64}">'
+    expected_brand_icon = f'<img class="brand-icon" src="data:image/png;base64,{expected_b64}"'
     html_text = html_path.read_text(encoding="utf-8")
     assert expected_tag in html_text
+    assert expected_brand_icon in html_text
+    assert '<span class="brand-dot"' not in html_text
